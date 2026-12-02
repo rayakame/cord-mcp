@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-FROM ghcr.io/astral-sh/uv:bookworm-slim AS builder
+FROM debian:trixie-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -20,15 +22,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 LABEL org.opencontainers.image.title="cord-mcp" \
       org.opencontainers.image.description="Discord Bot MCP server with live Gateway state caching and SQLite FTS5 search" \
       org.opencontainers.image.source="https://github.com/rayakame/cord-mcp" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 cordmcp \
     && useradd --system --uid 10001 --gid cordmcp --home-dir /data --no-create-home cordmcp \
