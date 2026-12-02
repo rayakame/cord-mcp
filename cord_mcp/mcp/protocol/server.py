@@ -677,11 +677,12 @@ class MCPServer[LifespanT = Any]:
         host: str = "127.0.0.1",
         port: int = 8000,
         path: str = "/mcp",
+        auth_token: str | None = None,
     ) -> None:
         """Run the MCP server over `aiohttp.web` Streamable HTTP transport."""
         from cord_mcp.mcp.protocol.transports import run_streamable_http_async
 
-        await run_streamable_http_async(self, host=host, port=port, path=path)
+        await run_streamable_http_async(self, host=host, port=port, path=path, auth_token=auth_token)
 
     async def run_sse_async(
         self,
@@ -690,8 +691,16 @@ class MCPServer[LifespanT = Any]:
         port: int = 8000,
         sse_path: str = "/sse",
         message_path: str = "/messages/",
+        auth_token: str | None = None,
     ) -> None:
         """Run the MCP server over `aiohttp.web` HTTP + SSE transport."""
         from cord_mcp.mcp.protocol.transports import run_sse_async
 
-        await run_sse_async(self, host=host, port=port, sse_path=sse_path, message_path=message_path)
+        await run_sse_async(
+            self,
+            host=host,
+            port=port,
+            sse_path=sse_path,
+            message_path=message_path,
+            auth_token=auth_token,
+        )

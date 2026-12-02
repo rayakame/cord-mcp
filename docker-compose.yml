@@ -1,0 +1,32 @@
+services:
+  cord-mcp:
+    image: ghcr.io/rayakame/cord-mcp:latest
+    build: .
+    container_name: cord-mcp
+    restart: unless-stopped
+    ports:
+      - "${CORD_MCP_BIND_IP:-127.0.0.1}:${CORD_MCP_PORT:-8000}:8000"
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?Set DISCORD_TOKEN in .env or environment}
+      CORD_MCP_HTTP_BEARER_TOKEN: ${CORD_MCP_HTTP_BEARER_TOKEN:-}
+      CORD_MCP_MODE: ${CORD_MCP_MODE:-gateway}
+      CORD_MCP_INTENTS: ${CORD_MCP_INTENTS:-auto}
+      CORD_MCP_READ_ONLY: ${CORD_MCP_READ_ONLY:-false}
+      CORD_MCP_ALLOWED_GUILDS: ${CORD_MCP_ALLOWED_GUILDS:-}
+      CORD_MCP_LOG_LEVEL: ${CORD_MCP_LOG_LEVEL:-INFO}
+      CORD_MCP_TRANSPORT: streamable-http
+      CORD_MCP_HOST: 0.0.0.0
+      CORD_MCP_PORT: 8000
+      CORD_MCP_DB_PATH: /data/messages.db
+    volumes:
+      - cord-mcp-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  cord-mcp-data:

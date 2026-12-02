@@ -165,6 +165,10 @@ def test_cli_root_flags_preserved_before_subcommands(monkeypatch: pytest.MonkeyP
     args_override = parser.parse_args(["--allowed-guilds", "111", "serve", "--allowed-guilds", "222"])
     assert args_override.allowed_guilds == "222"
 
+    args_bearer = parser.parse_args(["serve", "--transport", "streamable-http", "--http-bearer-token", "tok-abc"])
+    assert args_bearer.transport == "streamable-http"
+    assert args_bearer.http_bearer_token == "tok-abc"
+
     args_stats = parser.parse_args(["--db-path", "/tmp/custom.db", "stats"])
     assert args_stats.command == "stats"
     assert args_stats.db_path == "/tmp/custom.db"

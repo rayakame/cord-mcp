@@ -29,6 +29,7 @@ junit.xml
 # Local secrets & runtime DBs
 .env
 .env.*
+!.env.example
 *.db
 *.db-shm
 *.db-wal

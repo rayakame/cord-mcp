@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import secrets
+import signal
 import sys
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -64,6 +65,47 @@ def _make_localhost_guard_middleware() -> Middleware:
         return await handler(request)
 
     return localhost_guard
+
+
+def _make_bearer_auth_middleware(
+    expected_token: str,
+    *,
+    exempt_paths: frozenset[str] = frozenset({"/health"}),
+) -> Middleware:
+    @web.middleware
+    async def bearer_auth(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        if request.path in exempt_paths:
+            return await handler(request)
+
+        auth_header = request.headers.get("Authorization", "")
+        scheme, sep, credentials = auth_header.partition(" ")
+        if not sep or scheme.lower() != "bearer" or not secrets.compare_digest(credentials.strip(), expected_token):
+            return web.Response(
+                status=401,
+                headers={"WWW-Authenticate": "Bearer"},
+                text="Unauthorized: invalid or missing Bearer token",
+            )
+        return await handler(request)
+
+    return bearer_auth
+
+
+def _make_health_handler(server: MCPServer[Any]) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
+    payload = msgspec.json.encode(
+        {
+            "status": "ok",
+            "server": server.name,
+            "version": server.version,
+        }
+    )
+
+    async def handle_health(_request: web.Request) -> web.StreamResponse:
+        return web.Response(status=200, body=payload, content_type="application/json")
+
+    return handle_health
 
 
 def _is_notification_or_response_only(decoded: Any) -> bool:
@@ -198,11 +240,14 @@ def create_streamable_http_app(
     *,
     path: str = "/mcp",
     host: str = "127.0.0.1",
+    auth_token: str | None = None,
 ) -> web.Application:
     """Build an `aiohttp.web.Application` serving MCP Streamable HTTP at `path`."""
     middlewares: list[Middleware] = []
     if host.strip().lower() in _LOCALHOST_HOSTS:
         middlewares.append(_make_localhost_guard_middleware())
+    if auth_token:
+        middlewares.append(_make_bearer_auth_middleware(auth_token))
 
     app = web.Application(middlewares=middlewares, client_max_size=16 * 1024 * 1024)
     sessions: dict[str, _HttpSession] = {}
@@ -314,17 +359,27 @@ def create_streamable_http_app(
     app.router.add_post(path, handle_post)
     app.router.add_get(path, handle_get)
     app.router.add_delete(path, handle_delete)
+    if path != "/health":
+        app.router.add_get("/health", _make_health_handler(server))
     return app
 
 
 async def _serve_aiohttp_app(app: web.Application, *, host: str, port: int) -> None:
     runner = web.AppRunner(app, handle_signals=False, access_log=None)
     await runner.setup()
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, stop_event.set)
     try:
         site = web.TCPSite(runner, host=host, port=port)
         await site.start()
-        await asyncio.Future[None]()
+        await stop_event.wait()
     finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
         await runner.cleanup()
 
 
@@ -334,9 +389,10 @@ async def run_streamable_http_async(
     host: str = "127.0.0.1",
     port: int = 8000,
     path: str = "/mcp",
+    auth_token: str | None = None,
 ) -> None:
-    """Run `server` over `aiohttp.web` Streamable HTTP until cancelled."""
-    app = create_streamable_http_app(server, path=path, host=host)
+    """Run `server` over `aiohttp.web` Streamable HTTP until cancelled or signalled."""
+    app = create_streamable_http_app(server, path=path, host=host, auth_token=auth_token)
     await _serve_aiohttp_app(app, host=host, port=port)
 
 
@@ -369,11 +425,14 @@ def create_sse_app(
     sse_path: str = "/sse",
     message_path: str = "/messages/",
     host: str = "127.0.0.1",
+    auth_token: str | None = None,
 ) -> web.Application:
     """Build an `aiohttp.web.Application` serving MCP HTTP + SSE at `sse_path` and `message_path`."""
     middlewares: list[Middleware] = []
     if host.strip().lower() in _LOCALHOST_HOSTS:
         middlewares.append(_make_localhost_guard_middleware())
+    if auth_token:
+        middlewares.append(_make_bearer_auth_middleware(auth_token))
 
     app = web.Application(middlewares=middlewares, client_max_size=16 * 1024 * 1024)
     sessions: dict[str, _SseSession] = {}
@@ -448,6 +507,8 @@ def create_sse_app(
     normalized_msg_path = message_path.rstrip("/") or "/messages"
     app.router.add_post(normalized_msg_path, handle_message_post)
     app.router.add_post(f"{normalized_msg_path}/", handle_message_post)
+    if sse_path != "/health" and normalized_msg_path != "/health":
+        app.router.add_get("/health", _make_health_handler(server))
     return app
 
 
@@ -458,7 +519,14 @@ async def run_sse_async(
     port: int = 8000,
     sse_path: str = "/sse",
     message_path: str = "/messages/",
+    auth_token: str | None = None,
 ) -> None:
-    """Run `server` over `aiohttp.web` HTTP + SSE until cancelled."""
-    app = create_sse_app(server, sse_path=sse_path, message_path=message_path, host=host)
+    """Run `server` over `aiohttp.web` HTTP + SSE until cancelled or signalled."""
+    app = create_sse_app(
+        server,
+        sse_path=sse_path,
+        message_path=message_path,
+        host=host,
+        auth_token=auth_token,
+    )
     await _serve_aiohttp_app(app, host=host, port=port)

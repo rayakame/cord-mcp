@@ -32,6 +32,7 @@ class TestCordMCPConfig:
         assert cfg.read_only is False
         assert cfg.allowed_guild_ids is None
         assert cfg.transport == "stdio"
+        assert cfg.http_bearer_token is None
         assert cfg.is_guild_allowed(123456) is True
         assert cfg.is_guild_allowed(None) is True
 
@@ -46,6 +47,7 @@ class TestCordMCPConfig:
             "CORD_MCP_TRANSPORT": "streamable-http",
             "CORD_MCP_HOST": "0.0.0.0",
             "CORD_MCP_PORT": "9090",
+            "CORD_MCP_HTTP_BEARER_TOKEN": "  super-secret-bearer  ",
             "CORD_MCP_LOG_LEVEL": "info",
             "CORD_MCP_MAX_BACKFILL_PER_CALL": "2500",
         }
@@ -62,8 +64,10 @@ class TestCordMCPConfig:
         assert cfg.transport == "streamable-http"
         assert cfg.host == "0.0.0.0"
         assert cfg.port == 9090
+        assert cfg.http_bearer_token == "super-secret-bearer"
         assert cfg.log_level == "INFO"
         assert cfg.max_backfill_per_call == 2500
+        assert CordMCPConfig(token="tok123", http_bearer_token="   ").http_bearer_token is None
 
     def test_validation_errors(self) -> None:
         with pytest.raises(ValueError, match="CORD_MCP_MODE"):

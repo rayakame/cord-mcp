@@ -47,15 +47,34 @@ flowchart LR
 
 ## Quick Start
 
-`cord-mcp` runs on **Python 3.15+**.
+### Option A: Always-On Docker Daemon *(recommended for multi-client & 24/7 indexing)*
 
-### Run directly with `uvx` (once published to PyPI)
+Running `cord-mcp` as a persistent background container keeps **one** Discord Gateway connection, rate-limit state, and warm SQLite FTS5 index alive 24/7 so multiple MCP clients can connect instantly over `streamable-http`:
+
+```sh
+cp .env.example .env
+# Edit .env and set DISCORD_TOKEN (plus optional CORD_MCP_HTTP_BEARER_TOKEN)
+docker compose up -d
+```
+
+Or run the prebuilt multi-arch image (`linux/amd64`, `linux/arm64`) directly from GHCR:
+
+```sh
+docker run -d --name cord-mcp --restart unless-stopped \
+  -p 127.0.0.1:8000:8000 \
+  -v cord-mcp-data:/data \
+  -e DISCORD_TOKEN="your_bot_token" \
+  -e CORD_MCP_HTTP_BEARER_TOKEN="your_optional_bearer_secret" \
+  ghcr.io/rayakame/cord-mcp:latest
+```
+
+### Option B: Run directly with `uvx` (`stdio`, Python 3.15+)
 
 ```sh
 DISCORD_TOKEN="your_bot_token" uvx cord-mcp serve
 ```
 
-### Or install from source with `uv`
+### Option C: Install from source with `uv`
 
 ```sh
 git clone https://github.com/rayakame/cord-mcp.git
@@ -70,6 +89,21 @@ DISCORD_TOKEN="your_bot_token" uv run cord-mcp check-token
 ---
 
 ## MCP Client Configuration
+
+### Connecting to the Docker / Streamable HTTP Daemon
+
+```json
+{
+  "mcpServers": {
+    "cord-mcp": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_OPTIONAL_BEARER_SECRET"
+      }
+    }
+  }
+}
+```
 
 ### Claude Desktop / Cursor / VS Code (`stdio`)
 
@@ -124,10 +158,10 @@ Or from a local checkout:
 }
 ```
 
-### Streamable HTTP / SSE Server
+### Standalone Streamable HTTP / SSE Server
 
 ```sh
-DISCORD_TOKEN="YOUR_DISCORD_BOT_TOKEN" cord-mcp serve --transport streamable-http --host 127.0.0.1 --port 8000
+DISCORD_TOKEN="YOUR_DISCORD_BOT_TOKEN" cord-mcp serve --transport streamable-http --host 127.0.0.1 --port 8000 --http-bearer-token "YOUR_SECRET"
 ```
 
 ---
@@ -164,7 +198,8 @@ In the [Discord Developer Portal](https://discord.com/developers/applications):
 | `CORD_MCP_ALLOW_USER_MENTIONS` | — | `true` | Default `allow_user_mentions` setting on outbound messages. |
 | `CORD_MCP_ALLOW_REPLIED_USER_MENTION` | — | `true` | Default `mention_replied_user` setting on replies. |
 | `CORD_MCP_TRANSPORT` | `--transport` | `stdio` | `stdio`, `streamable-http`, or `sse`. |
-| `CORD_MCP_HOST` / `CORD_MCP_PORT` | `--host` / `--port` | `127.0.0.1` / `8000` | Bind address for `streamable-http` and `sse` transports. |
+| `CORD_MCP_HOST` / `CORD_MCP_PORT` | `--host` / `--port` | `127.0.0.1` / `8000` | Bind address for `streamable-http` and `sse` transports (`GET /health` exposed for probes). |
+| `CORD_MCP_HTTP_BEARER_TOKEN` | `--http-bearer-token` | *(unset)* | Optional `Authorization: Bearer <token>` secret required on `streamable-http` and `sse` endpoints. |
 | `CORD_MCP_LOG_LEVEL` | `--log-level` | `WARNING` | Stderr logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
 
 ### CLI Subcommands

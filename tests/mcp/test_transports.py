@@ -526,6 +526,78 @@ async def test_live_sse_transport(engine: CordMCPEngine) -> None:
                 assert r_404.status == 404
             async with http.get(sse_url, headers={"Host": "evil.example"}) as r_403:
                 assert r_403.status == 403
+            async with http.get(f"{base_url}/health") as r_health:
+                assert r_health.status == 200
+                health_json = await r_health.json()
+                assert health_json["status"] == "ok"
+
+
+async def test_bearer_auth_and_health_on_streamable_http_and_sse(engine: CordMCPEngine) -> None:
+    """Verify `CORD_MCP_HTTP_BEARER_TOKEN` protects `/mcp` and `/sse` while keeping `/health` open."""
+    server = create_mcp_server(config=engine.config, engine=engine, manage_lifecycle=False)
+
+    # 1. Streamable HTTP bound on 0.0.0.0 (Docker daemon mode) with Bearer auth
+    http_app = create_streamable_http_app(server, path="/mcp", host="0.0.0.0", auth_token="docker-secret-token")
+    async with _run_live_app(http_app) as (port, make_http_client):
+        base_url = f"http://127.0.0.1:{port}"
+        endpoint_url = f"{base_url}/mcp"
+
+        async with make_http_client() as unauth_http:
+            # /health stays unauthenticated for container HEALTHCHECK probes
+            async with unauth_http.get(f"{base_url}/health") as health_resp:
+                assert health_resp.status == 200
+                assert (await health_resp.json())["status"] == "ok"
+
+            # Missing header -> 401
+            async with unauth_http.post(
+                endpoint_url,
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            ) as r_missing:
+                assert r_missing.status == 401
+                assert r_missing.headers.get("WWW-Authenticate") == "Bearer"
+
+            # Wrong scheme or wrong token -> 401
+            async with unauth_http.post(
+                endpoint_url,
+                headers={"Authorization": "Basic ZG9ja2VyLXNlY3JldC10b2tlbg=="},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            ) as r_scheme:
+                assert r_scheme.status == 401
+
+            async with unauth_http.post(
+                endpoint_url,
+                headers={"Authorization": "Bearer wrong-token"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            ) as r_wrong:
+                assert r_wrong.status == 401
+
+        # Valid Bearer header -> full MCP session succeeds even with custom Host header on 0.0.0.0
+        async with make_http_client(
+            headers={"Authorization": "bearer docker-secret-token", "Host": "cord-mcp.internal:8000"}
+        ) as auth_http:
+            async with _open_streamable_http_mcp_client(auth_http, endpoint_url) as (session, state):
+                assert state["session_id"] is not None
+                tools_res = await session.list_tools()
+                assert len(tools_res.tools) == 77
+
+    # 2. SSE bound on 0.0.0.0 with Bearer auth
+    sse_app = create_sse_app(
+        server, sse_path="/sse", message_path="/messages/", host="0.0.0.0", auth_token="sse-secret-token"
+    )
+    async with _run_live_app(sse_app) as (port, make_http_client):
+        base_url = f"http://127.0.0.1:{port}"
+        sse_url = f"{base_url}/sse"
+
+        async with make_http_client() as unauth_http:
+            async with unauth_http.get(f"{base_url}/health") as health_resp:
+                assert health_resp.status == 200
+            async with unauth_http.get(sse_url, headers={"Accept": "text/event-stream"}) as r_unauth_sse:
+                assert r_unauth_sse.status == 401
+
+        async with make_http_client(headers={"Authorization": "Bearer sse-secret-token"}) as auth_http:
+            async with _open_sse_mcp_client(auth_http, base_url, sse_url) as (session, _):
+                status_data = await call_tool_json(session, "get_bot_status", {})
+                assert status_data["mode"] == "rest"
 
 
 # ---------------------------------------------------------------------------

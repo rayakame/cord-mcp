@@ -76,6 +76,11 @@ def _add_common_server_args(parser: argparse.ArgumentParser, *, is_subparser: bo
         "--port", type=int, default=str_default, help="Bind port for streamable-http / sse transports (default: 8000)."
     )
     parser.add_argument(
+        "--http-bearer-token",
+        default=str_default,
+        help="Optional Bearer token required on streamable-http / sse requests (defaults to CORD_MCP_HTTP_BEARER_TOKEN).",
+    )
+    parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
         default=str_default,
@@ -102,6 +107,7 @@ async def _run_serve(args: argparse.Namespace) -> int:
         transport=transport,
         host=args.host,
         port=args.port,
+        http_bearer_token=args.http_bearer_token,
         log_level=log_level,
     )
     _configure_stderr_logging(config.log_level)
@@ -113,9 +119,17 @@ async def _run_serve(args: argparse.Namespace) -> int:
         if config.transport == "stdio":
             await server.run_stdio_async()
         elif config.transport == "streamable-http":
-            await server.run_streamable_http_async(host=config.host, port=config.port)
+            await server.run_streamable_http_async(
+                host=config.host,
+                port=config.port,
+                auth_token=config.http_bearer_token,
+            )
         else:
-            await server.run_sse_async(host=config.host, port=config.port)
+            await server.run_sse_async(
+                host=config.host,
+                port=config.port,
+                auth_token=config.http_bearer_token,
+            )
     return 0
 
 

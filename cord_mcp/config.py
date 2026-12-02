@@ -90,6 +90,7 @@ class CordMCPConfig:
     transport: TransportMode = "stdio"
     host: str = "127.0.0.1"
     port: int = 8000
+    http_bearer_token: str | None = None
     log_level: LogLevel = "WARNING"
 
     def __post_init__(self) -> None:
@@ -115,6 +116,10 @@ class CordMCPConfig:
         if isinstance(self.db_path, str) and self.db_path != ":memory:":
             object.__setattr__(self, "db_path", Path(self.db_path).expanduser())
 
+        if self.http_bearer_token is not None:
+            cleaned_bearer = self.http_bearer_token.strip()
+            object.__setattr__(self, "http_bearer_token", cleaned_bearer or None)
+
     def is_guild_allowed(self, guild_id: int | None) -> bool:
         """Return True if access to the given guild is permitted by `allowed_guild_ids`."""
         if self.allowed_guild_ids is None:
@@ -137,6 +142,7 @@ class CordMCPConfig:
         transport: TransportMode | None = None,
         host: str | None = None,
         port: int | None = None,
+        http_bearer_token: str | None = None,
         log_level: LogLevel | None = None,
     ) -> CordMCPConfig:
         """Load configuration from environment variables with optional explicit overrides."""
@@ -190,6 +196,8 @@ class CordMCPConfig:
 
         resolved_host = (host or env.get("CORD_MCP_HOST") or "127.0.0.1").strip()
         resolved_port = port if port is not None else int(env.get("CORD_MCP_PORT", "8000"))
+        raw_bearer = http_bearer_token if http_bearer_token is not None else env.get("CORD_MCP_HTTP_BEARER_TOKEN")
+        resolved_bearer = raw_bearer.strip() if raw_bearer and raw_bearer.strip() else None
 
         raw_level = (log_level or env.get("CORD_MCP_LOG_LEVEL") or "WARNING").strip().upper()
         if raw_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
@@ -213,5 +221,6 @@ class CordMCPConfig:
             transport=resolved_transport,
             host=resolved_host,
             port=resolved_port,
+            http_bearer_token=resolved_bearer,
             log_level=resolved_level,
         )
