@@ -303,7 +303,7 @@ requires-dist = [
     { name = "aiohttp", extras = ["speedups"], marker = "extra == 'speedups'" },
     { name = "aiosqlite", specifier = "~=0.22" },
     { name = "colorlog", specifier = "~=6.10" },
-    { name = "msgspec", specifier = ">=0.22,<1.0" },
+    { name = "msgspec", specifier = ">=0.23,<1.0" },
     { name = "multidict", specifier = "~=7.2" },
 ]
 provides-extras = ["speedups"]

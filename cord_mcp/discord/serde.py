@@ -220,6 +220,7 @@ def dec_hook(tp: typing.Any, obj: object) -> object:
                 typing.cast("typing.Sequence[typing.Any]", obj),
                 type=types.GenericAlias(list, (val_tp,)),
                 dec_hook=dec_hook,
+                str_keys=True,
             )
             return _IdMap({item.id: item for item in items})
         if isinstance(obj, dict):
@@ -227,6 +228,7 @@ def dec_hook(tp: typing.Any, obj: object) -> object:
                 obj,
                 type=types.GenericAlias(dict, (snowflakes.Snowflake, val_tp)),
                 dec_hook=dec_hook,
+                str_keys=True,
             )
             return _IdMap(mapped)
         msg = f"Expected list or dict for IdMap, got {type(obj).__name__}"
@@ -420,7 +422,7 @@ def encode_str(obj: object) -> str:
 
 def convert[T](obj: object, type: typing.TypeForm[T], *, strict: bool = True) -> T:
     """Convert an already-parsed JSON object/array into `type` using `msgspec`."""
-    return msgspec.convert(obj, type=type, strict=strict, dec_hook=dec_hook)
+    return msgspec.convert(obj, type=type, strict=strict, dec_hook=dec_hook, str_keys=True)
 
 
 def to_builtins(obj: object) -> typing.Any:
