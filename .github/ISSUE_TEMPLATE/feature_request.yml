@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new MCP tool, resource, prompt, or Discord API v10 capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / Motivation
+      description: What workflow or Discord capability are you trying to accomplish with an LLM agent?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Tool / Behavior
+      description: Suggested MCP tool/resource signature, parameters, and expected output.
+    validations:
+      required: true

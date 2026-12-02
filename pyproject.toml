@@ -1,0 +1,202 @@
+[project]
+name = "cord-mcp"
+version = "0.1.0"
+description = "High-performance Discord Bot MCP server with Gateway state cache, SQLite FTS5 message search, and a streamlined Discord API v10 engine."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Rayakame", email = "github.android206@passmail.net" }
+]
+requires-python = ">=3.15,<3.16"
+keywords = ["discord", "mcp", "model-context-protocol", "hikari", "gateway", "fts5", "bot", "llm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Communications :: Chat",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "aiohttp~=3.14",
+    "aiosqlite~=0.22",
+    "colorlog~=6.10",
+    "msgspec>=0.22,<1.0",
+    "multidict~=7.2",
+]
+
+[project.optional-dependencies]
+speedups = [
+    "aiohttp[speedups]",
+]
+
+[project.scripts]
+"cord-mcp" = "cord_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/rayakame/cord-mcp"
+Repository = "https://github.com/rayakame/cord-mcp"
+Issues = "https://github.com/rayakame/cord-mcp/issues"
+Changelog = "https://github.com/rayakame/cord-mcp/blob/main/CHANGELOG.md"
+CI = "https://github.com/rayakame/cord-mcp/actions"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cord_mcp"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["cord_mcp", "LICENSE", "README.md"]
+
+[dependency-groups]
+dev = [
+    { include-group = "nox" },
+    { include-group = "ruff" },
+    { include-group = "pyright" },
+    { include-group = "ty" },
+    { include-group = "pytest" },
+]
+changelog = [
+    "towncrier>=26.9",
+]
+codespell = [
+    "codespell>=2.4",
+]
+nox = [
+    "nox>=2026.10",
+]
+pyright = [
+    "pyright>=1.1.414",
+]
+pytest = [
+    "coverage>=7.17",
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+]
+ruff = [
+    "ruff>=0.17",
+]
+slotscheck = [
+    "slotscheck>=0.21",
+]
+ty = [
+    "ty>=1.0",
+]
+
+[tool.towncrier]
+directory = "changes"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+title_format = "## {version} ({project_date})"
+issue_format = "[#{issue}](https://github.com/rayakame/cord-mcp/pull/{issue})"
+
+[[tool.towncrier.type]]
+directory = "breaking"
+name = "Breaking changes"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "deprecation"
+name = "Deprecations"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "feature"
+name = "Features"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "bugfix"
+name = "Bug fixes"
+showcontent = true
+
+[tool.slotscheck]
+strict-imports = true
+require-subclass = true
+exclude-classes = '''
+^cord_mcp\.discord\.internal\.enums:(Enum|Flag|_EnumMeta|_FlagMeta)$
+'''
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+include = ["cord_mcp", "tools", "noxfile.py"]
+exclude = [
+    "**/__init__.py",
+    "cord_mcp/discord/internal/enums.py",
+    "cord_mcp/discord/internal/fast_protocol.py",
+]
+pythonVersion = "3.15"
+typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = "warning"
+reportMissingTypeStubs = "none"
+reportImportCycles = "none"
+reportIncompatibleMethodOverride = "none"
+reportOverlappingOverload = "none"
+reportIncompatibleVariableOverride = "none"
+reportUnknownMemberType = "warning"
+reportUntypedFunctionDecorator = "warning"
+reportOptionalMemberAccess = "warning"
+
+[tool.ty.src]
+include = ["cord_mcp", "tools", "noxfile.py"]
+exclude = [
+    "cord_mcp/discord/internal/enums.py",
+    "cord_mcp/discord/internal/fast_protocol.py",
+]
+
+[tool.ty.rules]
+redundant-condition = "ignore"
+
+[tool.coverage.run]
+relative_files = true
+branch = true
+source = ["cord_mcp"]
+omit = ["cord_mcp/__main__.py"]
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
+exclude_also = [
+    "if typing.TYPE_CHECKING:",
+    "if TYPE_CHECKING:",
+    "@typing.overload",
+    "@overload",
+    "raise NotImplementedError",
+    "@abc.abstractmethod",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+xfail_strict = true
+norecursedirs = [
+    "*.egg-info",
+    ".git",
+    ".nox",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    "dist",
+    "venv",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+required_plugins = ["pytest-asyncio"]
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+asyncio_mode = "auto"
+
+[tool.codespell]
+skip = ".git,.venv,.nox,.pytest_cache,.ruff_cache,dist,*.lock"
+ignore-words-list = "nd,ot,te,statics,ser,ba"

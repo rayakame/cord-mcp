@@ -1,0 +1,24 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please **do not** report security vulnerabilities through public GitHub issues.
+
+Instead, submit a private report via **[GitHub Security Advisories](https://github.com/rayakame/cord-mcp/security/advisories/new)**. Include a minimal reproduction, affected configuration/tools, and potential impact. You can expect an initial response within 72 hours.
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` | Yes |
+
+## Security Model & Operational Hardening
+
+`cord-mcp` exposes Discord Bot capabilities to LLM hosts over the Model Context Protocol (MCP). When deploying in shared or semi-trusted environments, use the built-in defense-in-depth controls:
+
+1. **Official Bot Tokens Only**: `cord-mcp` strictly validates official Discord Bot tokens and rejects OAuth2 `Bearer` or user tokens. Store tokens in secret stores or environment variables (`DISCORD_TOKEN` / `CORD_MCP_TOKEN`)—never commit `.env` files.
+2. **Read-Only Mode (`CORD_MCP_READ_ONLY=true` / `--read-only`)**: Enforces a hard guard inside `CordMCPEngine.require_write()` that blocks all message creation/editing/deletion, channel/role/guild administration, webhook execution, and moderation mutations.
+3. **Guild Allowlisting (`CORD_MCP_ALLOWED_GUILDS`)**: Restricts discovery, channel resolution, message reads, SQLite FTS5 searches, stats, and write operations exclusively to the configured comma-separated Guild Snowflake IDs.
+4. **Safe Mentions by Default**: Every outbound message, forum post, and webhook tool disables `@everyone`, `@here`, and `@role` pings unless explicitly enabled on that specific tool call (`allow_everyone=True` or `allow_role_mentions`).
+5. **Local SQLite Message Index**: By default, indexed messages are persisted locally under `~/.local/share/cord-mcp/messages.db` (or `XDG_DATA_HOME`) and hard-deleted immediately upon `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` events. Use `CORD_MCP_DB_PATH=:memory:` if you do not want message history written to disk.
+6. **Network Binding (`streamable-http` / `sse`)**: HTTP transports bind to `127.0.0.1` by default with DNS-rebinding protection enabled for localhost. Do not bind to `0.0.0.0` without an authenticating reverse proxy or TLS tunnel.

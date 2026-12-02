@@ -1,0 +1,284 @@
+# Copyright (c) 2020 Nekokatt
+# Copyright (c) 2021-present davfsa
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+from __future__ import annotations
+
+from unittest import mock
+
+import msgspec
+import pytest
+
+from cord_mcp.discord import serde, snowflakes, urls, users
+from cord_mcp.discord.internal import routes
+from tests.discord import hikari_test_helpers
+
+
+class TestPartialUser:
+    @pytest.fixture
+    def obj(self):
+        # ABC, so must be stubbed.
+        return hikari_test_helpers.mock_class_namespace(users.PartialUser, slots_=False)()
+
+    def test_accent_colour_alias_property(self, obj):
+        obj.accent_color = object()
+
+        assert obj.accent_colour is obj.accent_color
+
+
+class TestUser:
+    @pytest.fixture
+    def obj(self):
+        # ABC, so must be stubbed.
+        return hikari_test_helpers.mock_class_namespace(users.User, slots_=False)()
+
+    def test_accent_colour_alias_property(self, obj):
+        obj.accent_color = object()
+
+        assert obj.accent_colour is obj.accent_color
+
+    def test_avatar_decoration_make_url_with_all_args(self, obj):
+        obj.avatar_decoration = users.AvatarDecoration(
+            asset_hash="18dnf8dfbakfdh", sku_id=snowflakes.Snowflake(123), expires_at=None
+        )
+
+        with mock.patch.object(
+            routes, "CDN_AVATAR_DECORATION", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.avatar_decoration.make_url(size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.MEDIA_PROXY_URL, hash=obj.avatar_decoration.asset_hash, size=4096, file_format="PNG", lossless=True
+        )
+
+    def test_make_avatar_url_format_set_to_deprecated_ext_argument_if_provided(self, obj):
+        obj.id = 123321
+        obj.avatar_hash = "fofoof"
+
+        with mock.patch.object(
+            routes, "CDN_USER_AVATAR", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_avatar_url(file_format="JPEG") == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=123321, hash="fofoof", size=4096, file_format="JPEG", lossless=True
+        )
+
+    def test_make_avatar_url_when_no_hash(self, obj):
+        obj.avatar_hash = None
+        assert obj.make_avatar_url(file_format="PNG", size=1024) is None
+
+    def test_make_avatar_url_when_format_is_None_and_avatar_hash_is_for_gif(self, obj):
+        obj.avatar_hash = "a_18dnf8dfbakfdh"
+
+        with mock.patch.object(
+            routes, "CDN_USER_AVATAR", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_avatar_url(file_format=None, size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=obj.id, hash="a_18dnf8dfbakfdh", size=4096, file_format="GIF", lossless=True
+        )
+
+    def test_make_avatar_url_when_format_is_None_and_avatar_hash_is_not_for_gif(self, obj):
+        obj.avatar_hash = "18dnf8dfbakfdh"
+
+        with mock.patch.object(
+            routes, "CDN_USER_AVATAR", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_avatar_url(file_format=None, size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=obj.id, hash=obj.avatar_hash, size=4096, file_format="PNG", lossless=True
+        )
+
+    def test_make_avatar_url_with_all_args(self, obj):
+        obj.avatar_hash = "18dnf8dfbakfdh"
+
+        with mock.patch.object(
+            routes, "CDN_USER_AVATAR", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_avatar_url(file_format="URL", size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=obj.id, hash=obj.avatar_hash, size=4096, file_format="URL", lossless=True
+        )
+
+    def test_display_avatar_url_when_avatar_url(self, obj):
+        with mock.patch.object(users.User, "make_avatar_url") as mock_make_avatar_url:
+            assert obj.display_avatar_url is mock_make_avatar_url.return_value
+
+    def test_display_avatar_url_when_no_avatar_url(self, obj):
+        with mock.patch.object(users.User, "make_avatar_url", return_value=None):
+            with mock.patch.object(users.User, "default_avatar_url") as mock_default_avatar_url:
+                assert obj.display_avatar_url is mock_default_avatar_url
+
+    def test_display_banner_url_when_banner_url(self, obj):
+        with mock.patch.object(users.User, "make_banner_url") as mock_make_banner_url:
+            assert obj.display_banner_url is mock_make_banner_url.return_value
+
+    def test_display_banner_url_when_no_banner_url(self, obj):
+        with mock.patch.object(users.User, "make_banner_url", return_value=None):
+            assert obj.display_banner_url is None
+
+    def test_default_avatar(self, obj):
+        obj.avatar_hash = "18dnf8dfbakfdh"
+        obj.discriminator = "1234"
+
+        with mock.patch.object(
+            routes, "CDN_DEFAULT_USER_AVATAR", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.default_avatar_url == "file"
+
+        route.compile_to_file.assert_called_once_with(urls.CDN_URL, style=4, file_format="PNG")
+
+    def test_default_avatar_for_migrated_users(self, obj):
+        obj.id = 377812572784820226
+        obj.avatar_hash = "18dnf8dfbakfdh"
+        obj.discriminator = "0"
+
+        with mock.patch.object(
+            routes, "CDN_DEFAULT_USER_AVATAR", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.default_avatar_url == "file"
+
+        route.compile_to_file.assert_called_once_with(urls.CDN_URL, style=0, file_format="PNG")
+
+    def test_make_banner_url_format_set_to_deprecated_ext_argument_if_provided(self, obj):
+        obj.id = 123321
+        obj.banner_hash = "fofoof"
+
+        with mock.patch.object(
+            routes, "CDN_USER_BANNER", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_banner_url(file_format="JPEG") == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=123321, hash="fofoof", size=4096, file_format="JPEG", lossless=True
+        )
+
+    def test_make_banner_url_when_no_hash(self, obj):
+        obj.banner_hash = None
+
+        with mock.patch.object(routes, "CDN_USER_BANNER") as route:
+            assert obj.make_banner_url(file_format=None, size=4096) is None
+
+        route.compile_to_file.assert_not_called()
+
+    def test_make_banner_url_when_format_is_None_and_banner_hash_is_for_gif(self, obj):
+        obj.banner_hash = "a_18dnf8dfbakfdh"
+
+        with mock.patch.object(
+            routes, "CDN_USER_BANNER", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_banner_url(file_format=None, size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=obj.id, hash="a_18dnf8dfbakfdh", size=4096, file_format="GIF", lossless=True
+        )
+
+    def test_make_banner_url_when_format_is_None_and_banner_hash_is_not_for_gif(self, obj):
+        obj.banner_hash = "18dnf8dfbakfdh"
+
+        with mock.patch.object(
+            routes, "CDN_USER_BANNER", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_banner_url(file_format=None, size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=obj.id, hash=obj.banner_hash, size=4096, file_format="PNG", lossless=True
+        )
+
+    def test_make_banner_url_with_all_args(self, obj):
+        obj.banner_hash = "18dnf8dfbakfdh"
+
+        with mock.patch.object(
+            routes, "CDN_USER_BANNER", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_banner_url(file_format="URL", size=4096) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, user_id=obj.id, hash=obj.banner_hash, size=4096, file_format="URL", lossless=True
+        )
+
+
+class TestPartialUserImpl:
+    @pytest.fixture
+    def obj(self):
+        return users.PartialUserImpl(
+            id=snowflakes.Snowflake(123),
+            discriminator="8637",
+            username="thomm.o",
+            global_name=None,
+            avatar_decoration=None,
+            collectibles=None,
+            avatar_hash=None,
+            banner_hash=None,
+            accent_color=None,
+            is_bot=False,
+            is_system=False,
+            flags=users.UserFlag.DISCORD_EMPLOYEE,
+            primary_guild=None,
+        )
+
+    def test_str_operator(self, obj):
+        assert str(obj) == "thomm.o#8637"
+
+    def test_str_operator_when_partial(self, obj):
+        msgspec.structs.force_setattr(obj, "username", serde.UNSET)
+        assert str(obj) == "Partial user ID 123"
+
+    def test_mention_property(self, obj):
+        assert obj.mention == "<@123>"
+
+    def test_display_name_property_when_global_name(self, obj):
+        msgspec.structs.force_setattr(obj, "global_name", "Thommo")
+        assert obj.display_name == obj.global_name
+
+    def test_display_name_property_when_no_global_name(self, obj):
+        msgspec.structs.force_setattr(obj, "global_name", None)
+        assert obj.display_name == obj.username
+
+
+class TestPrimaryGuild:
+    @pytest.fixture
+    def obj(self):
+        return users.PrimaryGuild(
+            identity_guild_id=snowflakes.Snowflake(1234), identity_enabled=True, tag="HKRI", badge_hash="abcd1234"
+        )
+
+    def test_make_url(self, obj):
+        with mock.patch.object(
+            routes, "CDN_PRIMARY_GUILD_BADGE", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_url() == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, guild_id=1234, hash="abcd1234", size=4096, file_format="PNG", lossless=True
+        )
+
+    def test_make_url_with_all_args(self, obj):
+        with mock.patch.object(
+            routes, "CDN_PRIMARY_GUILD_BADGE", new=mock.Mock(compile_to_file=mock.Mock(return_value="file"))
+        ) as route:
+            assert obj.make_url(file_format="WEBP", size=280, lossless=False) == "file"
+
+        route.compile_to_file.assert_called_once_with(
+            urls.CDN_URL, guild_id=1234, hash="abcd1234", size=280, file_format="WEBP", lossless=False
+        )

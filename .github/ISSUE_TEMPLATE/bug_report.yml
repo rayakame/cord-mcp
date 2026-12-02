@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug in cord-mcp or its Discord API v10 / SQLite FTS5 engine
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and which MCP tool/resource/mode triggered it.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps or Tool Payload to Reproduce
+      placeholder: |
+        Tool: send_message
+        Arguments: {"channel_id": "...", ...}
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: cord-mcp version, Python version, OS, and MCP host (Claude Desktop, Cursor, VS Code, HTTP, etc.)
+      placeholder: "cord-mcp 0.1.0, Python 3.15, macOS, Claude Desktop"
+    validations:
+      required: true

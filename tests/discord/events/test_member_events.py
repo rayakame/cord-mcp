@@ -1,0 +1,83 @@
+# Copyright (c) 2020 Nekokatt
+# Copyright (c) 2021-present davfsa
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+from __future__ import annotations
+
+from unittest import mock
+
+import pytest
+
+from cord_mcp.discord import guilds, snowflakes
+from cord_mcp.discord.events import member_events
+from tests.discord import hikari_test_helpers
+
+
+class TestMemberEvent:
+    @pytest.fixture
+    def event(self):
+        cls = hikari_test_helpers.mock_class_namespace(
+            member_events.MemberEvent,
+            slots_=False,
+            guild_id=mock.PropertyMock(return_value=snowflakes.Snowflake(123)),
+            user=mock.Mock(id=456),
+        )
+        return cls()
+
+    def test_user_id_property(self, event):
+        event.user_id == 456
+
+
+class TestMemberCreateEvent:
+    @pytest.fixture
+    def event(self):
+        return member_events.MemberCreateEvent(shard_id=getattr(None, "id", 0), member=mock.Mock())
+
+    def test_guild_property(self, event):
+        event.member.guild_id = 123
+        event.guild_id == 123
+
+    def test_user_property(self, event):
+        user = object()
+        event.member.user = user
+        event.user == user
+
+
+class TestMemberUpdateEvent:
+    @pytest.fixture
+    def event(self):
+        return member_events.MemberUpdateEvent(
+            shard_id=getattr(None, "id", 0), member=mock.Mock(), old_member=mock.Mock(guilds.Member)
+        )
+
+    def test_guild_property(self, event):
+        event.member.guild_id = 123
+        event.guild_id == 123
+
+    def test_user_property(self, event):
+        user = object()
+        event.member.user = user
+        event.user == user
+
+    def test_old_user_property(self, event):
+        event.member.guild_id = 123
+        event.member.id = 456
+
+        assert event.member.guild_id == 123
+        assert event.member.id == 456
