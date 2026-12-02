@@ -21,6 +21,7 @@
     <a href="#quick-start"><strong>Quick Start</strong></a> ·
     <a href="#docker-daemon"><strong>Docker Daemon</strong></a> ·
     <a href="#discord-bot-setup"><strong>Bot Setup</strong></a> ·
+    <a href="#user-token-setup"><strong>User Tokens</strong></a> ·
     <a href="#capabilities"><strong>Capabilities</strong></a> ·
     <a href="#configuration"><strong>Configuration</strong></a> ·
     <a href="#architecture"><strong>Architecture</strong></a>
@@ -67,7 +68,7 @@ Fastest setup for a single desktop client (Claude Desktop, Cursor, VS Code):
       "command": "uvx",
       "args": ["cord-mcp", "serve"],
       "env": {
-        "DISCORD_TOKEN": "YOUR_DISCORD_BOT_TOKEN"
+        "DISCORD_TOKEN": "YOUR_DISCORD_TOKEN"
       }
     }
   }
@@ -87,7 +88,7 @@ Keeps **one** persistent Gateway session and a warm SQLite FTS5 index running 24
 docker run -d --name cord-mcp --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -v cord-mcp-data:/data \
-  -e DISCORD_TOKEN="YOUR_DISCORD_BOT_TOKEN" \
+  -e DISCORD_TOKEN="YOUR_DISCORD_TOKEN" \
   -e CORD_MCP_HTTP_BEARER_TOKEN="YOUR_OPTIONAL_SECRET" \
   ghcr.io/rayakame/cord-mcp:latest
 ```
@@ -121,6 +122,39 @@ Enable these settings for your bot in the [Discord Developer Portal](https://dis
 | **Server Members Intent** | Recommended | Full member cache, role resolution, and thread member details |
 | **Presence Intent** | Optional | Live `list_presences` (`CORD_MCP_INTENTS=auto` degrades cleanly if off) |
 | **Bot Permissions** | Per workflow | `VIEW_CHANNEL` + `READ_MESSAGE_HISTORY` for search/reading; write/admin scopes as needed |
+
+<a id="user-token-setup"></a>
+
+## User Token Setup
+
+User tokens make the server act as your own account instead of a bot. This is unofficial (selfbot territory) and Discord may flag accounts, so the client impersonates the web client and runs conservatively.
+
+1. Open Discord in an **incognito window**, log in, and copy the token from the browser devtools (`Application` → `Local Storage` → `https://discord.com` → `token`). Close the window afterwards; logging out revokes the token.
+2. Start the server with `--token-type user` (or `CORD_MCP_TOKEN_TYPE=user`). `auto` also works: an unprefixed token is probed at startup with `GET /users/@me` (bot, then raw user, and for dotless tokens bearer). OAuth2 access tokens should carry the `Bearer ` prefix (or `--token-type bearer`); the server falls back to REST mode because the Gateway does not accept them.
+
+> [!TIP]
+> Use `--token-type bot` for bot deployments. It skips the probe and keeps startup working when Discord is unreachable.
+
+```sh
+cord-mcp serve --token "$DISCORD_USER_TOKEN" --token-type user
+```
+
+What the server does for user tokens:
+
+- Raw `Authorization: <token>` instead of `Authorization: Bot <token>`.
+- Browser-shaped `User-Agent`, `X-Super-Properties`, locale, timezone and client hints, with the build number scraped from the Discord login page and the Chrome version from Google's version history (refreshed every 6 hours, with fallbacks and `CORD_MCP_CLIENT_*` overrides).
+- User-style `IDENTIFY`: no intents, shard or large threshold, but `client_state`, presence and gateway subscriptions after `READY`.
+- One shard and `/gateway` instead of `/gateway/bot`.
+- Safe REST pacing (two concurrent requests, 100 ms spacing, and a 15-minute maximum wait before a rate limit turns into an error) and no automatic member chunking.
+- A stable installation ID stored next to the database file (0600) so the account keeps experiment continuity across restarts.
+- `READY.auth_token` refreshes the token in memory, so rotated tokens keep working until restart. The token is never persisted; write the new value back yourself if Discord rotates it.
+
+Recommended: run one Gateway session per token, keep the token out of the official desktop/mobile client if possible, and use `--read-only` when you only need search. Tools run with your account's permissions; missing rights surface as Discord 403 errors. Bot-only surfaces (application commands, interactions) are not exposed. DMs work when addressed by channel ID but are not listed; guild allowlists also filter them out.
+
+`get_bot_status` includes the current token so a rotated value can be written back; treat its output as secret.
+
+> [!NOTE]
+> TLS fingerprints and HTTP/2 behavior still come from `aiohttp`, not Chrome. Discord's anti-abuse checks look at those too, so a stable egress IP (no roaming VPN) and not sharing the token with other clients reduce the risk further.
 
 ---
 
@@ -193,9 +227,11 @@ Enable these settings for your bot in the [Discord Developer Portal](https://dis
 
 | Environment Variable | CLI Flag | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `DISCORD_TOKEN` / `CORD_MCP_TOKEN` | `--token` | *(required)* | Official Discord Bot token |
+| `DISCORD_TOKEN` / `CORD_MCP_TOKEN` | `--token` | *(required)* | Discord bot, user, or OAuth2 token |
+| `CORD_MCP_TOKEN_TYPE` | `--token-type` | `auto` | `auto`, `bot`, `user`, or `bearer` (REST-only) |
 | `CORD_MCP_MODE` | `--mode` | `gateway` | `gateway` (live cache + FTS5 sync) or `rest` |
-| `CORD_MCP_INTENTS` | `--intents` | `auto` | `auto`, `all`, `unprivileged`, or comma-separated names |
+| `CORD_MCP_INTENTS` | `--intents` | `auto` | `auto`, `all`, `unprivileged`, or comma-separated names (ignored for user tokens) |
+| `CORD_MCP_RATE_LIMIT_MODE` | `--rate-limit-mode` | `auto` | `auto` (safe for user and bearer tokens), `normal`, or `safe` (forces pacing for every token type) |
 | `CORD_MCP_DB_PATH` | `--db-path` | `~/.local/share/cord-mcp/messages.db` | SQLite file path or `:memory:` |
 | `CORD_MCP_READ_ONLY` | `--read-only` | `false` | Block all write, admin, and moderation tools |
 | `CORD_MCP_ALLOWED_GUILDS` | `--allowed-guilds` | *(all)* | Comma-separated allowlist of Guild IDs |
@@ -217,12 +253,15 @@ Enable these settings for your bot in the [Discord Developer Portal](https://dis
 | `CORD_MCP_AUTO_INDEX_REST` | `true` | Index messages fetched or sent via REST |
 | `CORD_MCP_ALLOW_USER_MENTIONS` | `true` | Default `allow_user_mentions` behavior on outbound messages |
 | `CORD_MCP_ALLOW_REPLIED_USER_MENTION` | `true` | Default `mention_replied_user` behavior on replies |
+| `CORD_MCP_CLIENT_BUILD_NUMBER` | *(scraped)* | Override the Discord client build number sent to the Gateway |
+| `CORD_MCP_CLIENT_BROWSER_VERSION` | *(scraped)* | Override the Chrome major version in client headers |
+| `CORD_MCP_CLIENT_PROPERTIES_OFFLINE` | `false` | Skip build/version scraping and token probing; `auto` resolves to bot |
 
 ```sh
 cord-mcp serve [options]          # Start the MCP server (default)
 cord-mcp tools [--json]           # Print all 77 tools, 6 resources, and 5 prompts
 cord-mcp stats [--db-path ...]    # Inspect SQLite FTS5 index & channel watermarks
-cord-mcp check-token [--token ..] # Validate bot token and list accessible guilds
+cord-mcp check-token [--token ..] # Validate bot/user token and list accessible guilds
 ```
 
 </details>

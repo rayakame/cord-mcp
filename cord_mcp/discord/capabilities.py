@@ -57,6 +57,9 @@ class GatewayCapabilities(enums.Flag):
     NONE = 0
     """Opts into no gateway capabilities."""
 
+    AUTH_TOKEN_REFRESH = 1 << 8
+    """Opts the client into receiving a rotated auth token in the `READY` payload."""
+
     CHANNEL_OBFUSCATION = 1 << 15
     """Opts the application into receiving obfuscated channel metadata for channels it can't view.
 

@@ -32,7 +32,7 @@ from unittest import mock
 import aiohttp
 import pytest
 
-from cord_mcp.discord import _about, errors, intents, presences, urls
+from cord_mcp.discord import _about, applications, errors, intents, presences, urls
 from cord_mcp.discord.api import shard as shard_api
 from cord_mcp.discord.impl import config, rate_limits, shard
 from cord_mcp.discord.internal import aio, net, time, ux
@@ -985,6 +985,23 @@ class TestGatewayShardImplAsync:
 
         assert client._keep_alive_task is None
 
+    async def test_start_cancellation_cleans_up_keep_alive(self, client, monkeypatch):
+        client._keep_alive_task = None
+        handshake_event = mock.Mock(is_set=mock.Mock(return_value=False))
+        future = asyncio.get_running_loop().create_future()
+        first_completed = mock.AsyncMock(side_effect=asyncio.CancelledError)
+
+        monkeypatch.setattr(asyncio, "Event", mock.Mock(return_value=handshake_event))
+        monkeypatch.setattr(asyncio, "create_task", mock.Mock(side_effect=lambda coro, name: (coro.close(), future)[1]))
+        monkeypatch.setattr(aio, "first_completed", first_completed)
+
+        with pytest.raises(asyncio.CancelledError):
+            await client.start()
+
+        assert future.cancelled()
+        assert client._keep_alive_task is None
+        assert client._handshake_event is None
+
     async def test_start(self, client):
         client._keep_alive_task = None
         client._shard_id = 20
@@ -1006,6 +1023,105 @@ class TestGatewayShardImplAsync:
         create_task.assert_called_once_with(keep_alive.return_value, name="keep alive (shard 20)")
         shield.assert_called_once_with(create_task.return_value)
         first_completed.assert_awaited_once_with(handshake_event.wait.return_value, shield.return_value)
+
+    async def test__store_auth_token(self, client):
+        callback = mock.Mock()
+        client._token_refresh_callback = callback
+
+        client._store_auth_token({"auth_token": "new-token"})
+        client._store_auth_token({"auth_token": None})
+        client._store_auth_token({})
+
+        assert client._token == "new-token"
+        callback.assert_called_once_with("new-token")
+
+    async def test_add_guild_subscription_ignores_bots(self, client, monkeypatch):
+        schedule = mock.Mock()
+        monkeypatch.setattr(shard.GatewayShardImpl, "_schedule_guild_subscriptions", schedule)
+        client._token_type = applications.TokenType.BOT
+
+        client.add_guild_subscription("123")
+
+        assert client._guild_ids == ()
+        schedule.assert_not_called()
+
+    async def test_add_guild_subscription_appends_and_schedules(self, client, monkeypatch):
+        schedule = mock.Mock()
+        monkeypatch.setattr(shard.GatewayShardImpl, "_schedule_guild_subscriptions", schedule)
+        client._token_type = applications.TokenType.USER
+
+        client.add_guild_subscription("123")
+        client.add_guild_subscription("123")
+
+        assert client._guild_ids == ("123",)
+        schedule.assert_called_once_with()
+
+    async def test__build_identify_payload_for_bot(self, client):
+        payload = await client._build_identify_payload()
+
+        assert payload["token"] == "lol"
+        assert payload["intents"] is client._intents
+        assert payload["shard"] == [0, 1]
+        assert payload["properties"] == {
+            "os": f"{platform.system()} {platform.architecture()[0]}",
+            "browser": "cord-mcp",
+            "device": "cord-mcp",
+        }
+        assert "client_state" not in payload
+
+    async def test__build_identify_payload_for_user(self, client, monkeypatch):
+        properties = mock.Mock(gateway_properties={"browser": "Chrome"})
+        get_properties = mock.AsyncMock(return_value=properties)
+        monkeypatch.setattr(shard.client_properties_impl, "get_client_properties", get_properties)
+        client._token_type = applications.TokenType.USER
+
+        payload = await client._build_identify_payload()
+
+        assert payload["token"] == "lol"
+        assert payload["properties"] == {"browser": "Chrome"}
+        assert payload["client_state"] == {"guild_versions": {}, "api_code_version": 0}
+        assert payload["presence"]["activities"] == []
+        assert "game" not in payload["presence"]
+        assert "intents" not in payload
+        assert "shard" not in payload
+        assert "large_threshold" not in payload
+        get_properties.assert_awaited_once_with()
+
+    async def test__subscribe_guilds(self, client, monkeypatch):
+        guild_ids = [str(index) for index in range(200)]
+        send_json = mock.AsyncMock()
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+
+        with mock.patch.object(asyncio, "sleep", new=mock.AsyncMock()) as sleep:
+            await client._subscribe_guilds(guild_ids)
+
+        assert send_json.await_count == 4
+        first_payload = send_json.await_args_list[0].args[0]
+        assert first_payload["op"] == 37
+        assert len(first_payload["d"]["subscriptions"]) == 60
+        assert first_payload["d"]["subscriptions"]["0"] == {
+            "typing": True,
+            "threads": True,
+            "activities": True,
+            "member_updates": True,
+            "thread_member_lists": [],
+            "members": [],
+            "channels": {},
+        }
+        assert sleep.await_count == 3
+
+    async def test__subscribe_guilds_when_send_fails(self, client, monkeypatch, caplog):
+        send_json = mock.AsyncMock(side_effect=RuntimeError("closed"))
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        sleep = mock.AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        with caplog.at_level("DEBUG", logger=client._logger.name):
+            await client._subscribe_guilds([str(index) for index in range(200)])
+
+        assert send_json.await_count == 2
+        sleep.assert_awaited_once_with(1.0)
+        assert "failed to send guild subscriptions: closed" in caplog.text
 
     async def test_update_presence(self, client):
         with mock.patch.object(shard.GatewayShardImpl, "_serialize_and_store_presence_payload") as presence:

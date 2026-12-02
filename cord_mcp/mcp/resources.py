@@ -57,7 +57,7 @@ def register_resources(server: MCPServer[Any], get_engine: EngineGetter) -> None
         "discord://guilds",
         name="discord_guilds",
         title="Accessible Discord Guilds",
-        description="List of all Discord servers accessible to the bot and permitted by CORD_MCP_ALLOWED_GUILDS.",
+        description="List of all Discord servers accessible to the authenticated account and permitted by CORD_MCP_ALLOWED_GUILDS.",
         mime_type="application/json",
     )
     @wrap_resource_errors

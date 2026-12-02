@@ -587,6 +587,10 @@ class RESTBucketManager:
     def max_rate_limit(self) -> float:
         return self._max_rate_limit
 
+    @max_rate_limit.setter
+    def max_rate_limit(self, value: float) -> None:
+        self._max_rate_limit = value
+
     @property
     def is_alive(self) -> bool:
         """Whether the component is alive."""

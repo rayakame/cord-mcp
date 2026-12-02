@@ -203,9 +203,12 @@ class TestGatewayBot:
             cache=bot._cache,
             executor=executor,
             http_settings=bot._http_settings,
+            max_concurrent_requests=None,
             max_rate_limit=200,
             max_retries=0,
+            min_request_interval=None,
             proxy_settings=bot._proxy_settings,
+            user_safe_defaults=None,
             dumps=bot._dumps,
             loads=bot._loads,
             rest_url="somewhere.com",
@@ -636,6 +639,44 @@ class TestGatewayBot:
         with pytest.raises(errors.ComponentStateConflictError):
             await bot.start()
 
+    def test_on_token_refresh(self, bot):
+        bot._rest = mock.Mock()
+
+        bot._on_token_refresh("new-token")
+
+        assert bot._token == "new-token"
+        bot._rest.set_token.assert_called_once_with("new-token")
+
+    @pytest.mark.asyncio
+    async def test_start_for_user_token_uses_anonymous_gateway_and_one_shard(
+        self, bot, rest, event_manager, event_factory
+    ):
+        bot._token_type = applications.TokenType.USER
+        bot._is_user = True
+        rest.fetch_gateway_url = mock.AsyncMock(return_value="wss://gateway.discord.gg")
+        rest.fetch_gateway_bot_info = mock.AsyncMock(side_effect=AssertionError("must not be called"))
+        started: list[dict[str, mock.Anything]] = []
+
+        def _mock_start_one_shard(*args, **kwargs):
+            started.append(kwargs)
+            bot._shards[kwargs["shard_id"]] = mock.Mock()
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(bot_impl, "_validate_activity"))
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "_start_one_shard", new=_mock_start_one_shard))
+        stack.enter_context(mock.patch.object(asyncio, "gather"))
+        stack.enter_context(mock.patch.object(asyncio, "Event"))
+        stack.enter_context(mock.patch.object(aio, "first_completed"))
+        event_manager.dispatch = mock.AsyncMock()
+
+        with stack:
+            await bot.start(shard_count=99)
+
+        rest.fetch_gateway_url.assert_awaited_once_with()
+        assert len(started) == 1
+        assert started[0]["shard_count"] == 1
+        assert started[0]["url"] == "wss://gateway.discord.gg"
+
     @pytest.mark.asyncio
     async def test_start(self, bot, rest, event_manager, event_factory):
         class MockSessionStartLimit:
@@ -990,6 +1031,7 @@ class TestGatewayBot:
             event_factory=bot._event_factory,
             intents=bot._intents,
             capabilities=bot._capabilities,
+            allowed_guild_ids=bot._allowed_guild_ids,
             initial_activity=activity,
             initial_is_afk=True,
             initial_idle_since=None,
@@ -1000,6 +1042,8 @@ class TestGatewayBot:
             loads=bot._loads,
             dumps=bot._dumps,
             token=bot._token,
+            token_type=bot._token_type,
+            token_refresh_callback=bot._on_token_refresh,
             url="https://some.website",
         )
         shard_obj.start.assert_awaited_once_with()

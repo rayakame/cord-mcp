@@ -1,7 +1,7 @@
 [project]
 name = "cord-mcp"
 version = "0.1.0"
-description = "High-performance Discord Bot MCP server with Gateway state cache, SQLite FTS5 message search, and a streamlined Discord API v10 engine."
+description = "High-performance Discord MCP server for bots and user tokens with Gateway state cache, SQLite FTS5 message search, and a streamlined Discord API v10 engine."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -9,7 +9,7 @@ authors = [
     { name = "Rayakame", email = "github.android206@passmail.net" }
 ]
 requires-python = ">=3.15,<3.16"
-keywords = ["discord", "mcp", "model-context-protocol", "hikari", "gateway", "fts5", "bot", "llm"]
+keywords = ["discord", "mcp", "model-context-protocol", "hikari", "gateway", "fts5", "bot", "selfbot", "user-token", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",

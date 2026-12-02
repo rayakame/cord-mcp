@@ -36,10 +36,11 @@ from compression import zstd
 import aiohttp
 import msgspec
 
+from cord_mcp.discord import applications, errors, presences, serde, snowflakes, urls
 from cord_mcp.discord import capabilities as capabilities_
-from cord_mcp.discord import errors, presences, serde, snowflakes, urls
 from cord_mcp.discord import intents as intents_
 from cord_mcp.discord.api import shard
+from cord_mcp.discord.impl import client_properties as client_properties_impl
 from cord_mcp.discord.impl import rate_limits
 from cord_mcp.discord.internal import aio, data_binding, net, time, ux
 
@@ -64,6 +65,7 @@ _OP: typing.Final[str] = sys.intern("op")
 _DISPATCH: typing.Final[int] = 0
 _HEARTBEAT: typing.Final[int] = 1
 _IDENTIFY: typing.Final[int] = 2
+_GUILD_SUBSCRIPTIONS_BULK: typing.Final[int] = 37
 _PRESENCE_UPDATE: typing.Final[int] = 3
 _VOICE_STATE_UPDATE: typing.Final[int] = 4
 _RESUME: typing.Final[int] = 6
@@ -331,7 +333,7 @@ class GatewayShardImpl(shard.GatewayShard):
     Parameters
     ----------
     token
-        The bot token to use.
+        The bot, user, or bearer token to use.
     url
         The gateway URL to use. This should not contain a query-string or
         fragments.
@@ -375,11 +377,14 @@ class GatewayShardImpl(shard.GatewayShard):
 
     __slots__: typing.Sequence[str] = (
         "_activity",
+        "_allowed_guild_ids",
         "_capabilities",
         "_dumps",
         "_event_factory",
         "_event_manager",
         "_gateway_url",
+        "_guild_ids",
+        "_guild_subscriptions_task",
         "_handshake_event",
         "_heartbeat_latency",
         "_http_settings",
@@ -402,6 +407,8 @@ class GatewayShardImpl(shard.GatewayShard):
         "_shard_id",
         "_status",
         "_token",
+        "_token_refresh_callback",
+        "_token_type",
         "_total_rate_limit",
         "_user_id",
         "_ws",
@@ -425,14 +432,20 @@ class GatewayShardImpl(shard.GatewayShard):
         proxy_settings: config.ProxySettings,
         event_manager: event_manager_.EventManager,
         event_factory: event_factory_.EventFactory,
+        allowed_guild_ids: frozenset[int] | None = None,
         token: str,
+        token_type: applications.TokenType | str = applications.TokenType.BOT,
+        token_refresh_callback: typing.Callable[[str], None] | None = None,
         url: str,
     ) -> None:
         self._activity = initial_activity
+        self._allowed_guild_ids = allowed_guild_ids
         self._capabilities = capabilities
         self._event_manager = event_manager
         self._event_factory = event_factory
         self._gateway_url = url
+        self._guild_ids: tuple[str, ...] = ()
+        self._guild_subscriptions_task: asyncio.Task[None] | None = None
         self._handshake_event: asyncio.Event | None = None
         self._heartbeat_latency = float("nan")
         self._http_settings = http_settings
@@ -456,6 +469,8 @@ class GatewayShardImpl(shard.GatewayShard):
         self._shard_id = shard_id
         self._status = initial_status
         self._token = token
+        self._token_refresh_callback = token_refresh_callback
+        self._token_type = applications.TokenType(token_type.title())
         self._total_rate_limit = rate_limits.WindowedBurstRateLimiter(
             f"shard {shard_id} total rate limit", *_TOTAL_RATELIMIT
         )
@@ -513,6 +528,13 @@ class GatewayShardImpl(shard.GatewayShard):
         self._is_closing = True
 
         self._keep_alive_task.cancel()
+        if self._guild_subscriptions_task is not None:
+            self._guild_subscriptions_task.cancel()
+            try:
+                await self._guild_subscriptions_task
+            except asyncio.CancelledError, Exception:
+                pass
+            self._guild_subscriptions_task = None
         try:
             await self._keep_alive_task
         except asyncio.CancelledError:
@@ -663,18 +685,29 @@ class GatewayShardImpl(shard.GatewayShard):
 
         self._handshake_event = asyncio.Event()
         keep_alive_task = asyncio.create_task(self._keep_alive(), name=f"keep alive (shard {self._shard_id})")
+        self._keep_alive_task = keep_alive_task
 
-        await aio.first_completed(self._handshake_event.wait(), asyncio.shield(keep_alive_task))
+        try:
+            await aio.first_completed(self._handshake_event.wait(), asyncio.shield(keep_alive_task))
+        except BaseException:
+            keep_alive_task.cancel()
+            try:
+                await keep_alive_task
+            except asyncio.CancelledError, Exception:
+                pass
+            self._keep_alive_task = None
+            self._handshake_event = None
+            raise
 
         if not self._handshake_event.is_set():
             # This might throw an error, or it might not, depending on what we do with it.
             # This occurs if the run task finished before the handshake completion event,
             # which implies the shard died before it could become ready/resume...
             keep_alive_task.result()
+            self._keep_alive_task = None
+            self._handshake_event = None
             msg = f"shard {self._shard_id} was closed before it could start successfully"
             raise RuntimeError(msg)
-
-        self._keep_alive_task = keep_alive_task
 
     @typing.override
     async def update_presence(
@@ -739,6 +772,63 @@ class GatewayShardImpl(shard.GatewayShard):
 
             await asyncio.sleep(heartbeat_interval)
 
+    def _store_auth_token(self, data: data_binding.JSONObject) -> None:
+        auth_token = data.get("auth_token")
+        if not isinstance(auth_token, str) or not auth_token:
+            return
+        self._token = auth_token
+        self._logger.info("received a rotated auth token from READY")
+        if self._token_refresh_callback is not None:
+            self._token_refresh_callback(auth_token)
+
+    def _schedule_guild_subscriptions(self) -> None:
+        if not self._guild_ids:
+            return
+        if self._guild_subscriptions_task is not None and not self._guild_subscriptions_task.done():
+            self._guild_subscriptions_task.cancel()
+        self._guild_subscriptions_task = asyncio.create_task(
+            self._subscribe_guilds(self._guild_ids), name=f"guild subscriptions (shard {self.id})"
+        )
+
+    def add_guild_subscription(self, guild_id: str) -> None:
+        """Subscribe to a guild joined while the session is running."""
+        if self._token_type is not applications.TokenType.USER or guild_id in self._guild_ids:
+            return
+        self._guild_ids = (*self._guild_ids, guild_id)
+        self._schedule_guild_subscriptions()
+
+    async def _subscribe_guilds(self, guild_ids: typing.Sequence[str]) -> None:
+        # User sessions receive almost no guild events until they subscribe; bots get this from intents.
+        for offset in range(0, len(guild_ids), 60):
+            subscriptions: dict[str, typing.Any] = {
+                guild_id: {
+                    "typing": True,
+                    "threads": True,
+                    "activities": True,
+                    "member_updates": True,
+                    "thread_member_lists": [],
+                    "members": [],
+                    "channels": {},
+                }
+                for guild_id in guild_ids[offset : offset + 60]
+            }
+            for attempt in range(2):
+                try:
+                    await self._send_json({_OP: _GUILD_SUBSCRIPTIONS_BULK, _D: {"subscriptions": subscriptions}})
+                    break
+                except Exception as exc:
+                    self._logger.debug("failed to send guild subscriptions: %s", exc)
+                    if attempt == 1:
+                        remaining = guild_ids[offset:]
+                        if remaining:
+                            self._guild_subscriptions_task = asyncio.create_task(
+                                self._subscribe_guilds(remaining), name=f"guild subscriptions retry (shard {self.id})"
+                            )
+                        return
+                    await asyncio.sleep(1.0)
+            if offset + 60 < len(guild_ids):
+                await asyncio.sleep(0.5)
+
     async def _poll_events(self) -> None:
         assert self._ws is not None
         assert self._handshake_event is not None
@@ -758,6 +848,7 @@ class GatewayShardImpl(shard.GatewayShard):
                 if name == _READY:
                     self._session_id = data["session_id"]
                     self._resume_gateway_url = data["resume_gateway_url"]
+                    self._store_auth_token(data)
                     user_pl = data["user"]
                     self._user_id = snowflakes.Snowflake(user_pl["id"])
 
@@ -774,10 +865,19 @@ class GatewayShardImpl(shard.GatewayShard):
                         data["v"],
                     )
                     self._handshake_event.set()
+                    if self._token_type is applications.TokenType.USER:
+                        self._guild_ids = tuple(
+                            str(guild["id"])
+                            for guild in data["guilds"]
+                            if self._allowed_guild_ids is None or int(guild["id"]) in self._allowed_guild_ids
+                        )
+                        self._schedule_guild_subscriptions()
 
                 elif name == _RESUMED:
                     self._logger.info("resumed session [session:%s, seq:%s]", self._session_id, self._seq)
                     self._handshake_event.set()
+                    if self._token_type is applications.TokenType.USER and self._guild_ids:
+                        self._schedule_guild_subscriptions()
                 elif name == _RATE_LIMITED:
                     self._logger.warning(
                         "rate-limited on opcode %d for %.1fs [session:%s, metadata:%s]",
@@ -820,6 +920,31 @@ class GatewayShardImpl(shard.GatewayShard):
 
             else:
                 self._logger.log(ux.TRACE, "unknown opcode %s received, it will be ignored...", op)
+
+    async def _build_identify_payload(self) -> data_binding.JSONObject:
+        payload: dict[str, typing.Any] = {
+            "token": self._token,
+            "capabilities": self._capabilities,
+        }
+        if self._token_type is applications.TokenType.USER:
+            properties = await client_properties_impl.get_client_properties()
+            presence = dict(self._serialize_and_store_presence_payload())
+            game = presence.pop("game", None)
+            presence["activities"] = [game] if game else []
+            payload["presence"] = presence
+            payload["properties"] = properties.gateway_properties
+            payload["client_state"] = {"guild_versions": {}, "api_code_version": 0}
+        else:
+            payload["presence"] = self._serialize_and_store_presence_payload()
+            payload["large_threshold"] = self._large_threshold
+            payload["properties"] = {
+                "os": f"{platform.system()} {platform.architecture()[0]}",
+                "browser": "cord-mcp",
+                "device": "cord-mcp",
+            }
+            payload["shard"] = [self._shard_id, self._shard_count]
+            payload["intents"] = self._intents
+        return payload
 
     async def _connect(self) -> tuple[asyncio.Task[None], ...]:
         if self._ws is not None:
@@ -891,25 +1016,7 @@ class GatewayShardImpl(shard.GatewayShard):
         # Perform handshake
         if self._seq is None:
             self._logger.info("identifying with new session")
-            await self._send_json(
-                {
-                    _OP: _IDENTIFY,
-                    _D: {
-                        "token": self._token,
-                        "large_threshold": self._large_threshold,
-                        "properties": {
-                            "os": f"{platform.system()} {platform.architecture()[0]}",
-                            "browser": "cord-mcp",
-                            "device": "cord-mcp",
-                        },
-                        "shard": [self._shard_id, self._shard_count],
-                        "intents": self._intents,
-                        "capabilities": self._capabilities,
-                        "presence": self._serialize_and_store_presence_payload(),
-                    },
-                },
-                internal=True,
-            )
+            await self._send_json({_OP: _IDENTIFY, _D: await self._build_identify_payload()}, internal=True)
         else:
             self._logger.info("resuming session %s", self._session_id)
             await self._send_json(
@@ -999,14 +1106,16 @@ class GatewayShardImpl(shard.GatewayShard):
                 self._handshake_event.clear()
 
                 # Cancel any left-over tasks
-                for task in lifetime_tasks:
-                    if not task.done() and not task.cancelled():
+                tasks = (*lifetime_tasks, self._guild_subscriptions_task)
+                for task in tasks:
+                    if task is not None and not task.done() and not task.cancelled():
                         task.cancel()
 
                         try:
                             await task
                         except asyncio.CancelledError:
                             pass
+                self._guild_subscriptions_task = None
 
                 # Wake queued payloads so they wait for the next connection (see `_acquire_rate_limits`)
                 self._total_rate_limit.close(_DisconnectedError())

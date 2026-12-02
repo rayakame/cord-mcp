@@ -118,8 +118,11 @@ class TestRESTApp:
             cache=None,
             executor=rest_app._executor,
             http_settings=rest_app._http_settings,
+            max_concurrent_requests=None,
             max_retries=0,
+            min_request_interval=None,
             proxy_settings=rest_app._proxy_settings,
+            user_safe_defaults=None,
             dumps=rest_app._dumps,
             loads=rest_app._loads,
             token="token",
@@ -144,8 +147,11 @@ class TestRESTApp:
             cache=None,
             executor=rest_app._executor,
             http_settings=rest_app._http_settings,
+            max_concurrent_requests=None,
             max_retries=0,
+            min_request_interval=None,
             proxy_settings=rest_app._proxy_settings,
+            user_safe_defaults=None,
             dumps=rest_app._dumps,
             loads=rest_app._loads,
             token="token",
@@ -563,6 +569,49 @@ class TestRESTClientImpl:
         )
         assert obj._token == "Type some_token"
         assert obj._token_type == "Type"
+
+    def test__init__when_token_type_is_USER_sends_raw_token(self):
+        obj = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=float("inf"),
+            proxy_settings=mock.Mock(),
+            token="some_token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+        )
+        assert obj._token == "some_token"
+        assert obj._token_type is applications.TokenType.USER
+        assert obj._max_concurrent_requests == 2
+        assert obj._min_request_interval == 0.1
+
+        obj = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=float("inf"),
+            proxy_settings=mock.Mock(),
+            token="some_token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+            user_safe_defaults=False,
+        )
+        assert obj._max_concurrent_requests is None
+        assert obj._min_request_interval is None
+
+        bearer = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=float("inf"),
+            proxy_settings=mock.Mock(),
+            token="some_token",
+            token_type="bearer",
+            rest_url=None,
+            executor=None,
+        )
+        assert bearer._max_concurrent_requests == 2
+        assert bearer._min_request_interval == 0.1
 
     def test__init__when_token_provided_as_string_without_type(self):
         with pytest.raises(ValueError, match="Token type required when a str is passed for `token`"):
@@ -2005,6 +2054,142 @@ class TestRESTClientImplAsync:
         route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
         rest_client._client_session.request.side_effect = exit_exception
         rest_client._token = "token"
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "token"
+
+    async def test_start_creates_semaphore_when_limited(self, rest_client):
+        rest_client._close_event = None
+        rest_client._max_concurrent_requests = 2
+        rest_client._client_session = mock.Mock()
+        rest_client._client_session_owner = False
+        rest_client._bucket_manager = mock.Mock()
+        rest_client._bucket_manager_owner = False
+
+        rest_client.start()
+
+        assert isinstance(rest_client._request_semaphore, asyncio.Semaphore)
+        await rest_client.close()
+
+    async def test__request_slot_paces_requests(self, rest_client):
+        loop = asyncio.get_running_loop()
+        rest_client._min_request_interval = 0.05
+        rest_client._last_request_at = loop.time() - 0.03
+        started_at = loop.time()
+
+        async with rest_client._request_slot():
+            pass
+
+        assert loop.time() - started_at >= 0.019
+
+    async def test__request_slot_limits_concurrency(self, rest_client):
+        rest_client._request_semaphore = asyncio.Semaphore(1)
+        active = 0
+        peak = 0
+
+        async def worker() -> None:
+            nonlocal active, peak
+            async with rest_client._request_slot():
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.01)
+                active -= 1
+
+        await asyncio.gather(worker(), worker(), worker())
+
+        assert peak == 1
+
+    async def test_update_token_updates_internal_headers(self, rest_client):
+        rest_client._token_type = applications.TokenType.BOT
+        rest_client.set_token("fresh")
+        assert rest_client._token == "Bot fresh"
+
+        rest_client._token_type = applications.TokenType.USER
+        rest_client.set_token("fresh")
+        assert rest_client._token == "fresh"
+
+    @hikari_test_helpers.timeout()
+    async def test_request_retries_after_rate_limit(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.NO_CONTENT
+            reason = "no content"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            async def read(self) -> bytes:
+                return b""
+
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.return_value = StubResponse()
+        rest_client._parse_ratelimits = mock.AsyncMock(side_effect=[0.0, None])
+        rest_client._max_retries = 2
+
+        assert await rest_client._request(route) is None
+        assert rest_client._parse_ratelimits.await_count == 2
+
+    @hikari_test_helpers.timeout()
+    async def test_request_raises_after_too_many_rate_limits(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.TOO_MANY_REQUESTS
+            reason = "too many requests"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            async def read(self) -> bytes:
+                return b"{}"
+
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.return_value = StubResponse()
+        rest_client._parse_ratelimits = mock.AsyncMock(return_value=0.0)
+        rest_client._max_retries = 1
+
+        with pytest.raises(errors.HTTPResponseError):
+            await rest_client._request(route)
+
+    @hikari_test_helpers.timeout()
+    async def test_request_when_user_token_sets_browser_headers(self, rest_client, exit_exception, monkeypatch):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token = "token"
+        rest_client._token_type = applications.TokenType.USER
+        monkeypatch.setenv("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", "1")
+        monkeypatch.setattr(rest.client_properties_impl, "_cached", None)
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert "Chrome/" in kwargs["headers"][rest._USER_AGENT_HEADER]
+        assert kwargs["headers"][rest._X_SUPER_PROPERTIES_HEADER]
+        assert kwargs["headers"][rest._X_DISCORD_LOCALE_HEADER] == "en-US"
+        assert kwargs["headers"][rest._X_INSTALLATION_ID_HEADER]
+        assert kwargs["headers"]["Sec-CH-UA"].startswith('"Chromium"')
+        assert kwargs["headers"]["Sec-CH-UA-Platform"] == '"Windows"'
+
+    @hikari_test_helpers.timeout()
+    async def test_request_sends_bot_prefix_for_bot_tokens(self, rest_client, exit_exception):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token_type = applications.TokenType.BOT
+        rest_client.set_token("token")
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "Bot token"
+
+    @hikari_test_helpers.timeout()
+    async def test_request_sends_raw_token_for_user_tokens(self, rest_client, exit_exception):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token_type = applications.TokenType.USER
+        rest_client.set_token("token")
 
         with pytest.raises(exit_exception):
             await rest_client._request(route)

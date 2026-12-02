@@ -140,9 +140,17 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     ) -> None:
         return None
 
+    @staticmethod
+    def _is_private_channel_payload(payload: data_binding.JSONObject) -> bool:
+        # DM and group-DM channel events have no guild_id; Hikari only models guild channels here.
+        return "guild_id" not in payload
+
     @event_manager_base.filtered(channel_events.GuildChannelCreateEvent, config.CacheComponents.GUILD_CHANNELS)
     def on_channel_create(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#channel-create for more info."""
+        if self._is_private_channel_payload(payload):
+            return
+
         event = self._event_factory.deserialize_guild_channel_create_event(shard, payload)
 
         if self._cache:
@@ -153,6 +161,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(channel_events.GuildChannelUpdateEvent, config.CacheComponents.GUILD_CHANNELS)
     def on_channel_update(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#channel-update for more info."""
+        if self._is_private_channel_payload(payload):
+            return
+
         old = self._cache.get_guild_channel(snowflakes.Snowflake(payload["id"])) if self._cache else None
         event = self._event_factory.deserialize_guild_channel_update_event(shard, payload, old_channel=old)
 
@@ -167,6 +178,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     )
     def on_channel_delete(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#channel-delete for more info."""
+        if self._is_private_channel_payload(payload):
+            return
+
         event = self._event_factory.deserialize_guild_channel_delete_event(shard, payload)
 
         if self._cache:

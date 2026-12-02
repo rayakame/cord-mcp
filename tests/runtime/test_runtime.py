@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import types
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,7 @@ import pytest
 
 from cord_mcp.config import CordMCPConfig
 from cord_mcp.discord import serde
+from cord_mcp.discord.applications import TokenType
 from cord_mcp.discord.audit_logs import AuditLogChange, AuditLogEntry, AuditLogEventType, MessageDeleteEntryInfo
 from cord_mcp.discord.auto_mod import (
     AutoModBlockMessage,
@@ -22,6 +24,7 @@ from cord_mcp.discord.auto_mod import (
     AutoModTriggerType,
     KeywordTrigger,
 )
+from cord_mcp.discord.capabilities import GatewayCapabilities
 from cord_mcp.discord.channels import (
     ChannelFlag,
     ChannelType,
@@ -88,6 +91,7 @@ from cord_mcp.discord.guilds import (
     RESTGuild,
     Role,
 )
+from cord_mcp.discord.impl.rest import RESTClientImpl
 from cord_mcp.discord.intents import Intents
 from cord_mcp.discord.invites import InviteType, InviteWithMetadata
 from cord_mcp.discord.messages import (
@@ -592,6 +596,10 @@ class FakeGatewayBot:
         self._me = me
         self._start_error = start_error
         self.is_alive = False
+        self._token_type = TokenType.BOT
+        self._is_user = False
+        self._capabilities = GatewayCapabilities.NONE
+        self._event_manager = types.SimpleNamespace(_auto_chunk_members=True)
         self._listeners: list[tuple[type[Any], Callable[[Any], Coroutine[Any, Any, None]]]] = []
 
     def get_me(self) -> OwnUser | None:
@@ -1395,6 +1403,83 @@ async def test_intent_negotiation_auto_degrades_cleanly(monkeypatch: pytest.Monk
         assert status["gateway_ready"] is True
         assert status["degraded_intents_warning"] == engine.degraded_intents_warning
         assert status["bot_user"]["id"] == str(BOT_ID)
+
+
+async def test_user_token_sets_all_intents_and_user_transport() -> None:
+    rest_mock = MagicMock()
+    rest_mock.fetch_my_user = AsyncMock(return_value=_make_own_user())
+    bot = FakeGatewayBot(rest=rest_mock, cache=FakeCache(), intents=Intents.ALL, me=_make_own_user())
+
+    cfg = CordMCPConfig(token="test-user-token", token_type="user", mode="gateway", db_path=":memory:")
+    async with CordMCPEngine(cfg, rest_client=rest_mock, gateway_bot=bot) as engine:  # type: ignore[arg-type]
+        assert engine.token_type == "user"
+        assert engine.active_intents == Intents.ALL
+        assert bot._token_type is TokenType.USER
+        assert bot._is_user is True
+        assert bot._event_manager._auto_chunk_members is False
+        assert bot._capabilities & GatewayCapabilities.AUTH_TOKEN_REFRESH
+        status = await engine.get_status()
+        assert status["token_type"] == "user"
+
+        safe_bot = engine._create_gateway_bot(Intents.ALL)
+        assert safe_bot.token_type is TokenType.USER
+        assert safe_bot._event_manager._auto_chunk_members is False
+        assert safe_bot._rest._request_semaphore is None  # created on start
+        assert safe_bot._rest._min_request_interval == 0.1
+
+    bot_engine = CordMCPEngine(
+        CordMCPConfig(token="MA.TTTT.ttttttttttttttttt", db_path=":memory:", rate_limit_mode="safe")
+    )
+    bot_engine._token_type = "bot"
+    bot_transport = bot_engine._create_gateway_bot(Intents.ALL)
+    assert bot_transport.token_type is TokenType.BOT
+    assert bot_transport._event_manager._auto_chunk_members is True
+    assert bot_transport._rest._min_request_interval == 0.1
+    await bot_engine.close()
+
+
+async def test_engine_start_user_gateway_uses_all_intents(monkeypatch: pytest.MonkeyPatch) -> None:
+    rest_mock = MagicMock()
+    rest_mock.fetch_my_user = AsyncMock(return_value=_make_own_user())
+    created: list[FakeGatewayBot] = []
+
+    def _fake_bot_factory(self: CordMCPEngine, intents: Intents) -> Any:
+        bot = FakeGatewayBot(rest=rest_mock, cache=FakeCache(), intents=intents, me=_make_own_user())
+        created.append(bot)
+        return bot
+
+    monkeypatch.setattr(CordMCPEngine, "_create_gateway_bot", _fake_bot_factory)
+
+    cfg = CordMCPConfig(token="test-user-token", token_type="user", mode="gateway", db_path=":memory:")
+    async with CordMCPEngine(cfg) as engine:
+        assert len(created) == 1
+        assert created[0].is_alive is True
+        assert engine.active_intents == Intents.ALL
+        assert engine.token_type == "user"
+
+
+async def test_injected_rest_client_is_retagged_for_user_token() -> None:
+    rest_mock = MagicMock(spec=RESTClientImpl)
+    rest_mock.fetch_my_user = AsyncMock(return_value=_make_own_user())
+
+    cfg = CordMCPConfig(token="test-user-token", token_type="user", mode="rest", db_path=":memory:")
+    async with CordMCPEngine(cfg, rest_client=rest_mock) as engine:  # type: ignore[arg-type]
+        assert engine.token_type == "user"
+
+    rest_mock.set_token.assert_called_once_with("test-user-token")
+    rest_mock.apply_safe_defaults.assert_called_once_with()
+
+
+async def test_bearer_token_falls_back_to_rest_mode() -> None:
+    rest_mock = MagicMock()
+    rest_mock.fetch_my_user = AsyncMock(return_value=_make_own_user())
+
+    cfg = CordMCPConfig(token="bearer-token", token_type="bearer", mode="gateway", db_path=":memory:")
+    async with CordMCPEngine(cfg, rest_client=rest_mock) as engine:
+        assert engine.token_type == "bearer"
+        assert engine.config.mode == "gateway"
+        assert engine.mode == "rest"
+        assert engine.active_intents is None
 
 
 async def test_engine_cache_first_reads_rest_fallback_and_permissions() -> None:

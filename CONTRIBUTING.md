@@ -1,6 +1,6 @@
 # Contributing to cord-mcp
 
-`cord-mcp` is a high-performance Discord Model Context Protocol (MCP) server for official Discord Bots, published to PyPI as `cord-mcp` with full `py.typed` strict typing.
+`cord-mcp` is a high-performance Discord Model Context Protocol (MCP) server for official Discord Bots and user tokens, published to PyPI as `cord-mcp` with full `py.typed` strict typing.
 
 ## Architecture Overview
 
@@ -9,6 +9,7 @@
 - `cord_mcp/runtime/` — `CordMCPEngine` coordinating Gateway live-sync, cache-first + REST-fallback reads, multi-page incremental/backward backfill, declarative Components V2 / Embed / Poll builders, and 64-bit string-ID serializers.
 - `cord_mcp/mcp/` — Native `msgspec` + `aiohttp.web` MCP server (`cord_mcp.mcp.protocol` speaking `stdio`, `streamable-http`, and `sse` with zero `attrs`/`pydantic`/`starlette` runtime bloat), 77 tools across 6 domain modules (`discovery`, `messages_read`, `messages_write`, `channels_threads`, `guild_admin`, `moderation`), 6 resources, and 5 prompts.
 - `cord_mcp/cli.py` — Console entrypoint (`cord-mcp serve`, `cord-mcp tools`, `cord-mcp stats`, `cord-mcp check-token`).
+- `cord_mcp/token.py` — Token type normalization and bot/user/bearer auto-detection.
 
 ## Development Commands
 

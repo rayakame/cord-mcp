@@ -48,14 +48,14 @@ def format_discord_exception(exc: BaseException) -> str:
         msg_part = getattr(exc, "message", None) or str(exc)
         return (
             f"Discord 403 Forbidden{code_part}: {msg_part}. "
-            "Check the bot's role hierarchy and effective channel/guild permissions."
+            "Check the authenticated account's role hierarchy and effective channel/guild permissions."
         )
     if isinstance(exc, discord_errors.NotFoundError):
         code_part = f" (Discord code {exc.code})" if getattr(exc, "code", None) else ""
         msg_part = getattr(exc, "message", None) or str(exc)
         return f"Discord 404 Not Found{code_part}: {msg_part}."
     if isinstance(exc, discord_errors.UnauthorizedError):
-        return f"Discord 401 Unauthorized: {getattr(exc, 'message', None) or exc}. Verify the bot token."
+        return f"Discord 401 Unauthorized: {getattr(exc, 'message', None) or exc}. Verify the token and its type (bot/user/bearer)."
     if isinstance(exc, discord_errors.BadRequestError):
         code_part = f" (Discord code {exc.code})" if getattr(exc, "code", None) else ""
         errors_detail = getattr(exc, "errors", None)

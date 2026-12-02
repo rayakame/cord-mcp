@@ -83,6 +83,10 @@ class RESTClient(traits.NetworkSettingsAware, abc.ABC):
         """
 
     @abc.abstractmethod
+    def set_token(self, token: str) -> None:
+        """Replace the authentication token used for following requests."""
+
+    @abc.abstractmethod
     async def close(self) -> None:
         """Close the client session."""
 

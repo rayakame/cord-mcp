@@ -13,13 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from cord_mcp import __version__
-from cord_mcp.config import ConnectionMode, CordMCPConfig, LogLevel, TransportMode, default_db_path
+from cord_mcp.config import ConnectionMode, CordMCPConfig, LogLevel, RateLimitMode, TransportMode, default_db_path
 from cord_mcp.discord.applications import TokenType
+from cord_mcp.discord.errors import ForbiddenError, HikariError
 from cord_mcp.discord.impl.rest import RESTApp
 from cord_mcp.mcp.server import create_mcp_server
 from cord_mcp.runtime.engine import CordMCPEngine
 from cord_mcp.runtime.serializers import serialize_guild, serialize_user
 from cord_mcp.store.message_store import MessageStore
+from cord_mcp.token import TokenTypeSetting, resolve_token_type
 
 
 def _configure_stderr_logging(level: str) -> None:
@@ -36,7 +38,15 @@ def _configure_stderr_logging(level: str) -> None:
 def _add_common_server_args(parser: argparse.ArgumentParser, *, is_subparser: bool = False) -> None:
     str_default: Any = argparse.SUPPRESS if is_subparser else None
     parser.add_argument(
-        "--token", default=str_default, help="Discord Bot token (defaults to CORD_MCP_TOKEN or DISCORD_TOKEN env var)."
+        "--token",
+        default=str_default,
+        help="Discord bot/user/OAuth2 token (defaults to CORD_MCP_TOKEN or DISCORD_TOKEN env var).",
+    )
+    parser.add_argument(
+        "--token-type",
+        choices=("auto", "bot", "user", "bearer"),
+        default=str_default,
+        help="Token type: 'auto' (default, probes Discord), 'bot', 'user', or 'bearer' (OAuth2).",
     )
     parser.add_argument(
         "--mode",
@@ -48,6 +58,12 @@ def _add_common_server_args(parser: argparse.ArgumentParser, *, is_subparser: bo
         "--intents",
         default=str_default,
         help="Gateway intents: 'auto' (default), 'all', 'unprivileged', or comma-separated intent names.",
+    )
+    parser.add_argument(
+        "--rate-limit-mode",
+        choices=("auto", "normal", "safe"),
+        default=str_default,
+        help="REST pacing: 'auto' (default, safe for user tokens), 'normal', or 'safe'.",
     )
     parser.add_argument(
         "--db-path",
@@ -96,13 +112,17 @@ async def _run_serve(args: argparse.Namespace) -> int:
     mode: ConnectionMode | None = args.mode
     transport: TransportMode | None = args.transport
     log_level: LogLevel | None = args.log_level
+    token_type: TokenTypeSetting | None = args.token_type
+    rate_limit_mode: RateLimitMode | None = args.rate_limit_mode
 
     config = CordMCPConfig.from_env(
         token=args.token,
+        token_type=token_type,
         mode=mode,
         intents=args.intents,
         db_path=args.db_path,
         read_only=True if args.read_only else None,
+        rate_limit_mode=rate_limit_mode,
         allowed_guild_ids=allowed_guilds,
         transport=transport,
         host=args.host,
@@ -238,21 +258,37 @@ async def _run_stats(db_path_raw: str | None, guild_id_raw: str | None) -> int:
     return 0
 
 
-async def _run_check_token(token_arg: str | None) -> int:
-    config = CordMCPConfig.from_env(token=token_arg, mode="rest", db_path=":memory:")
+async def _run_check_token(token_arg: str | None, token_type_arg: TokenTypeSetting | None = None) -> int:
+    config = CordMCPConfig.from_env(token=token_arg, token_type=token_type_arg, mode="rest", db_path=":memory:")
+    token_type = await resolve_token_type(config.token, config.token_type)
     rest_app = RESTApp()
     await rest_app.start()
+    hikari_type = TokenType(token_type.title())
     try:
-        async with rest_app.acquire(config.token, TokenType.BOT) as client:
+        async with rest_app.acquire(config.token, hikari_type) as client:
             me = await client.fetch_my_user()
-            guilds = await client.fetch_my_guilds()
+            try:
+                guilds = await client.fetch_my_guilds()
+                guild_count: int | None = len(guilds)
+                guild_payload: list[dict[str, Any]] | None = [serialize_guild(g) for g in guilds]
+                guilds_error: str | None = None
+            except ForbiddenError:
+                guild_count = None
+                guild_payload = None
+                guilds_error = "token lacks the 'guilds' scope"
             payload = {
                 "ok": True,
+                "token_type": token_type,
+                "user": serialize_user(me),
                 "bot_user": serialize_user(me),
-                "guild_count": len(guilds),
-                "guilds": [serialize_guild(g) for g in guilds],
+                "guild_count": guild_count,
+                "guilds": guild_payload,
+                "guilds_error": guilds_error,
             }
             sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    except HikariError as exc:
+        sys.stderr.write(f"Token check failed: {exc}\n")
+        return 2
     finally:
         await rest_app.close()
     return 0
@@ -262,7 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level `cord-mcp` CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="cord-mcp",
-        description="Cord MCP: High-performance Discord Bot MCP server with Gateway cache and SQLite FTS5 search.",
+        description="Cord MCP: High-performance Discord MCP server for bot and user tokens with Gateway cache and SQLite FTS5 search.",
     )
     parser.add_argument("--version", action="version", version=f"cord-mcp {__version__}")
     _add_common_server_args(parser)
@@ -279,9 +315,17 @@ def build_parser() -> argparse.ArgumentParser:
     stats_parser.add_argument("--db-path", default=argparse.SUPPRESS, help="Path to SQLite database file.")
     stats_parser.add_argument("--guild-id", help="Optional guild Snowflake ID filter.")
 
-    check_parser = subparsers.add_parser("check-token", help="Verify Discord Bot token and list accessible guilds.")
+    check_parser = subparsers.add_parser("check-token", help="Verify a Discord token and list accessible guilds.")
     check_parser.add_argument(
-        "--token", default=argparse.SUPPRESS, help="Discord Bot token (defaults to CORD_MCP_TOKEN or DISCORD_TOKEN)."
+        "--token",
+        default=argparse.SUPPRESS,
+        help="Discord bot/user/OAuth2 token (defaults to CORD_MCP_TOKEN or DISCORD_TOKEN).",
+    )
+    check_parser.add_argument(
+        "--token-type",
+        choices=("auto", "bot", "user", "bearer"),
+        default=argparse.SUPPRESS,
+        help="Token type (defaults to CORD_MCP_TOKEN_TYPE or auto-detection).",
     )
 
     return parser
@@ -298,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.command == "stats":
             code = asyncio.run(_run_stats(getattr(args, "db_path", None), args.guild_id))
         elif args.command == "check-token":
-            code = asyncio.run(_run_check_token(getattr(args, "token", None)))
+            code = asyncio.run(_run_check_token(getattr(args, "token", None), getattr(args, "token_type", None)))
         else:
             code = asyncio.run(_run_serve(args))
     except KeyboardInterrupt:

@@ -192,7 +192,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         allow_role_mentions: bool | list[str] = False,
         mention_replied_user: bool | None = None,
     ) -> dict[str, Any]:
-        """Edit an existing message authored by the bot.
+        """Edit an existing message authored by the authenticated account.
 
         When editing a message that was originally sent with Components V2, Discord
         requires `MessageFlag.IS_COMPONENTS_V2` to remain set—pass `is_components_v2=True`
@@ -260,6 +260,16 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         guild_id = await engine.ensure_channel_access(cid)
 
         stored_existing = await engine.store.get_message(int(mid)) if engine.store.is_open else None
+        if engine.token_type in ("user", "bearer"):
+            me = engine.me or await engine.rest.fetch_my_user()
+            existing_author_id = (
+                stored_existing.author_id
+                if stored_existing is not None
+                else (await engine.rest.fetch_message(cid, mid)).author.id
+            )
+            if existing_author_id != me.id:
+                msg = "User tokens can only edit messages authored by the authenticated account."
+                raise ValueError(msg)
         existing_is_v2 = bool(
             stored_existing is not None and (stored_existing.flags & int(MessageFlag.IS_COMPONENTS_V2))
         )
@@ -472,7 +482,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
 
     @register_tool(server, title="End Poll", idempotent=True)
     async def end_poll(channel_id: str, message_id: str) -> dict[str, Any]:
-        """Immediately expire/finalize an active poll on a message authored by the bot."""
+        """Immediately expire/finalize an active poll on a message authored by the authenticated account."""
         engine = get_engine()
         engine.require_write()
 
@@ -480,12 +490,22 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         mid = parse_snowflake(message_id)
         guild_id = await engine.ensure_channel_access(cid)
 
+        if engine.token_type in ("user", "bearer"):
+            me = engine.me or await engine.rest.fetch_my_user()
+            stored = await engine.store.get_message(int(mid)) if engine.store.is_open else None
+            author_id = (
+                stored.author_id if stored is not None else (await engine.rest.fetch_message(cid, mid)).author.id
+            )
+            if author_id != me.id:
+                msg = "User tokens can only end polls on messages authored by the authenticated account."
+                raise ValueError(msg)
+
         updated = await engine.rest.end_poll(cid, mid)
         return await _index_and_serialize(engine, updated, guild_id)
 
     @register_tool(server, title="Trigger Typing Indicator", read_only=False)
     async def trigger_typing(channel_id: str) -> dict[str, Any]:
-        """Trigger the bot's typing indicator in a channel (~10 seconds or until a message is sent)."""
+        """Trigger the authenticated account's typing indicator in a channel (~10 seconds or until a message is sent)."""
         engine = get_engine()
         engine.require_write()
 

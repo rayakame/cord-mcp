@@ -56,6 +56,7 @@ jobs:
           docker run -d --rm --name cord-mcp-smoke \
             -p 127.0.0.1:18080:8000 \
             -e DISCORD_TOKEN=smoke-placeholder-token \
+            -e CORD_MCP_TOKEN_TYPE=bot \
             -e CORD_MCP_MODE=rest \
             -e CORD_MCP_DB_PATH=:memory: \
             -e CORD_MCP_HTTP_BEARER_TOKEN=smoke-secret-token \

@@ -131,7 +131,7 @@ class TestEventManagerImpl:
         event_manager_impl.dispatch.assert_not_called()
 
     def test_on_channel_create_stateful(self, event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
         event = mock.Mock(channel=mock.Mock(channels.GuildChannel))
 
         event_factory.deserialize_guild_channel_create_event.return_value = event
@@ -142,8 +142,34 @@ class TestEventManagerImpl:
         event_factory.deserialize_guild_channel_create_event.assert_called_once_with(shard, payload)
         event_manager_impl.dispatch.assert_called_once_with(event)
 
+    def test_on_channel_create_ignores_private_channels(self, event_manager_impl, shard, event_factory):
+        payload = {"id": 123, "type": channels.ChannelType.DM}
+
+        event_manager_impl.on_channel_create(shard, payload)
+
+        event_factory.deserialize_guild_channel_create_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
+        payload["type"] = channels.ChannelType.GROUP_DM
+        event_manager_impl.on_channel_create(shard, payload)
+
+        event_factory.deserialize_guild_channel_create_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
+    def test_on_channel_update_ignores_private_channels(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_channel_update(shard, {"id": 123, "type": channels.ChannelType.DM})
+
+        event_factory.deserialize_guild_channel_update_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
+    def test_on_channel_delete_ignores_private_channels(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_channel_delete(shard, {"id": 123, "type": channels.ChannelType.DM})
+
+        event_factory.deserialize_guild_channel_delete_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
     def test_on_channel_create_stateless(self, stateless_event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
 
         stateless_event_manager_impl.on_channel_create(shard, payload)
 
@@ -153,7 +179,7 @@ class TestEventManagerImpl:
         )
 
     def test_on_channel_update_stateful(self, event_manager_impl, shard, event_factory):
-        payload = {"id": 123}
+        payload = {"id": 123, "guild_id": 1}
         old_channel = object()
         event = mock.Mock(channel=mock.Mock(channels.GuildChannel))
 
@@ -170,7 +196,7 @@ class TestEventManagerImpl:
         event_manager_impl.dispatch.assert_called_once_with(event)
 
     def test_on_channel_update_stateless(self, stateless_event_manager_impl, shard, event_factory):
-        payload = {"id": 123}
+        payload = {"id": 123, "guild_id": 1}
 
         stateless_event_manager_impl.on_channel_update(shard, payload)
 
@@ -180,7 +206,7 @@ class TestEventManagerImpl:
         )
 
     def test_on_channel_delete_stateful(self, event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
         event = mock.Mock(channel=mock.Mock(id=123))
 
         event_factory.deserialize_guild_channel_delete_event.return_value = event
@@ -192,7 +218,7 @@ class TestEventManagerImpl:
         event_manager_impl.dispatch.assert_called_once_with(event)
 
     def test_on_channel_delete_stateless(self, stateless_event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
 
         stateless_event_manager_impl.on_channel_delete(shard, payload)
 

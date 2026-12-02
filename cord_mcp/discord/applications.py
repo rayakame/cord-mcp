@@ -575,6 +575,7 @@ class TokenType(str, enums.Enum):
     BOT = "Bot"
     BASIC = "Basic"
     BEARER = "Bearer"
+    USER = "User"
 
 
 @typing.final
@@ -628,7 +629,7 @@ class ApplicationRoleConnectionMetadataRecord(msgspec.Struct, frozen=True, kw_on
 
 
 def get_token_id(token: str) -> snowflakes.Snowflake:
-    """Try to get the bot ID stored in a token."""
+    """Try to get the account ID stored in a user or bot token."""
     try:
         segment = token.split(".", 1)[0]
         segment += "=" * (len(segment) % 4)

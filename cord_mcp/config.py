@@ -8,8 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from cord_mcp.discord.impl.client_properties import set_data_dir
+from cord_mcp.token import ResolvedTokenType, TokenTypeSetting
+
 type ConnectionMode = Literal["gateway", "rest"]
 type TransportMode = Literal["stdio", "streamable-http", "sse"]
+type RateLimitMode = Literal["auto", "normal", "safe"]
 type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -44,23 +48,31 @@ def _parse_snowflake_set(raw: str | None) -> frozenset[int] | None:
     return frozenset(items) if items else None
 
 
-def normalize_bot_token(raw_token: str) -> str:
-    """Normalize a Discord bot token, stripping whitespace and any leading `Bot ` prefix."""
+def normalize_token(raw_token: str, token_type: TokenTypeSetting = "auto") -> tuple[str, TokenTypeSetting]:
+    """Normalize a Discord token, stripping whitespace and any leading prefix."""
     token = raw_token.strip()
     lowered = token.lower()
     if lowered == "bot" or lowered.startswith("bot "):
         token = token[3:].strip()
-        lowered = token.lower()
-    if lowered == "bearer" or lowered.startswith("bearer "):
-        msg = "Bearer/OAuth2 user tokens are not supported; provide an official Discord Bot token."
-        raise ValueError(msg)
+        if token_type == "auto":
+            token_type = "bot"
+    elif lowered == "bearer" or lowered.startswith("bearer "):
+        token = token[7:].strip()
+        if token_type == "auto":
+            token_type = "bearer"
+
     if not token:
         msg = (
-            "Discord Bot token is empty. Set DISCORD_TOKEN (or CORD_MCP_TOKEN) in your environment "
+            "Discord token is empty. Set DISCORD_TOKEN (or CORD_MCP_TOKEN) in your environment "
             "or pass --token on the CLI."
         )
         raise ValueError(msg)
-    return token
+    return token, token_type
+
+
+def normalize_bot_token(raw_token: str) -> str:
+    """Normalize a Discord token, stripping whitespace and any leading `Bot ` or `Bearer ` prefix."""
+    return normalize_token(raw_token)[0]
 
 
 def default_db_path() -> Path:
@@ -92,13 +104,24 @@ class CordMCPConfig:
     port: int = 8000
     http_bearer_token: str | None = None
     log_level: LogLevel = "WARNING"
+    token_type: TokenTypeSetting = "auto"
+    rate_limit_mode: RateLimitMode = "auto"
 
     def __post_init__(self) -> None:
-        normalized = normalize_bot_token(self.token)
+        if self.token_type not in ("auto", "bot", "user", "bearer"):
+            msg = f"Unsupported token type {self.token_type!r}; expected 'auto', 'bot', 'user', or 'bearer'."
+            raise ValueError(msg)
+
+        normalized, resolved_type = normalize_token(self.token, self.token_type)
         object.__setattr__(self, "token", normalized)
+        object.__setattr__(self, "token_type", resolved_type)
 
         if self.mode not in ("gateway", "rest"):
             msg = f"Unsupported mode {self.mode!r}; expected 'gateway' or 'rest'."
+            raise ValueError(msg)
+
+        if self.rate_limit_mode not in ("auto", "normal", "safe"):
+            msg = f"Unsupported rate limit mode {self.rate_limit_mode!r}; expected 'auto', 'normal', or 'safe'."
             raise ValueError(msg)
 
         if self.transport not in ("stdio", "streamable-http", "sse"):
@@ -115,6 +138,8 @@ class CordMCPConfig:
 
         if isinstance(self.db_path, str) and self.db_path != ":memory:":
             object.__setattr__(self, "db_path", Path(self.db_path).expanduser())
+        if isinstance(self.db_path, Path):
+            set_data_dir(self.db_path.parent)
 
         if self.http_bearer_token is not None:
             cleaned_bearer = self.http_bearer_token.strip()
@@ -128,16 +153,24 @@ class CordMCPConfig:
             return False
         return int(guild_id) in self.allowed_guild_ids
 
+    def uses_safe_rate_limits(self, resolved_token_type: ResolvedTokenType | TokenTypeSetting) -> bool:
+        """Return True when conservative request pacing should be applied."""
+        return self.rate_limit_mode == "safe" or (
+            self.rate_limit_mode == "auto" and resolved_token_type in ("user", "bearer")
+        )
+
     @classmethod
     def from_env(
         cls,
         environ: Mapping[str, str] | None = None,
         *,
         token: str | None = None,
+        token_type: TokenTypeSetting | None = None,
         mode: ConnectionMode | None = None,
         intents: str | None = None,
         db_path: str | Path | None = None,
         read_only: bool | None = None,
+        rate_limit_mode: RateLimitMode | None = None,
         allowed_guild_ids: frozenset[int] | None = None,
         transport: TransportMode | None = None,
         host: str | None = None,
@@ -151,6 +184,11 @@ class CordMCPConfig:
         resolved_token = (
             token or env.get("CORD_MCP_TOKEN") or env.get("DISCORD_TOKEN") or env.get("DISCORD_BOT_TOKEN") or ""
         )
+        raw_token_type = (token_type or env.get("CORD_MCP_TOKEN_TYPE") or "auto").strip().lower()
+        if raw_token_type not in ("auto", "bot", "user", "bearer"):
+            msg = f"Invalid CORD_MCP_TOKEN_TYPE={raw_token_type!r}; expected 'auto', 'bot', 'user', or 'bearer'."
+            raise ValueError(msg)
+        resolved_token_type: TokenTypeSetting = raw_token_type
 
         raw_mode = mode or env.get("CORD_MCP_MODE", "gateway").strip().lower()
         if raw_mode not in ("gateway", "rest"):
@@ -176,6 +214,11 @@ class CordMCPConfig:
         resolved_read_only = (
             read_only if read_only is not None else _parse_bool(env.get("CORD_MCP_READ_ONLY"), default=False)
         )
+        raw_rate_limit_mode = (rate_limit_mode or env.get("CORD_MCP_RATE_LIMIT_MODE") or "auto").strip().lower()
+        if raw_rate_limit_mode not in ("auto", "normal", "safe"):
+            msg = f"Invalid CORD_MCP_RATE_LIMIT_MODE={raw_rate_limit_mode!r}; expected 'auto', 'normal', or 'safe'."
+            raise ValueError(msg)
+        resolved_rate_limit_mode: RateLimitMode = raw_rate_limit_mode
         resolved_allowed_guilds = (
             allowed_guild_ids
             if allowed_guild_ids is not None
@@ -207,6 +250,7 @@ class CordMCPConfig:
 
         return cls(
             token=resolved_token,
+            token_type=resolved_token_type,
             mode=resolved_mode,
             intents=resolved_intents,
             db_path=resolved_db,
@@ -214,6 +258,7 @@ class CordMCPConfig:
             auto_index_gateway=auto_index_gateway,
             auto_index_rest=auto_index_rest,
             max_backfill_per_call=max_backfill,
+            rate_limit_mode=resolved_rate_limit_mode,
             read_only=resolved_read_only,
             allowed_guild_ids=resolved_allowed_guilds,
             default_allow_user_mentions=allow_user_mentions,

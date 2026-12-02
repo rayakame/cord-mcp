@@ -107,7 +107,7 @@ class GatewayBot(traits.GatewayBotAware):
     Parameters
     ----------
     token
-        The bot token to sign in with.
+        The bot, user, or bearer token to sign in with.
     allow_color
         Whether enable coloured console logs will be enabled on any platform that is a TTY.
         Setting a `"CLICOLOR"` environment variable to any **non `0`** value
@@ -221,6 +221,13 @@ class GatewayBot(traits.GatewayBotAware):
         Note that this only applies to the REST API component that communicates
         with Discord, and will not affect sharding or third party HTTP endpoints
         that may be in use.
+    user_safe_defaults
+        Whether to apply conservative REST pacing defaults. [`None`][] applies
+        them for user and bearer tokens only, [`True`][] for every token type,
+        and [`False`][] for none.
+    token_type
+        The kind of token provided: bot, user, or bearer. Bearer tokens can
+        only use the REST client, not this Gateway client.
     max_retries
         Maximum number of times a request will be retried if
         it fails with a `5xx` status.
@@ -284,6 +291,7 @@ class GatewayBot(traits.GatewayBotAware):
     """
 
     __slots__ = (
+        "_allowed_guild_ids",
         "_cache",
         "_capabilities",
         "_closed_event",
@@ -294,12 +302,14 @@ class GatewayBot(traits.GatewayBotAware):
         "_executor",
         "_http_settings",
         "_intents",
+        "_is_user",
         "_loads",
         "_proxy_settings",
         "_rest",
         "_shards",
         "_token",
         "_token_id",
+        "_token_type",
         "shards",
     )
 
@@ -318,11 +328,16 @@ class GatewayBot(traits.GatewayBotAware):
         loads: data_binding.JSONDecoder = data_binding.default_json_loads,
         intents: intents_.Intents = intents_.Intents.ALL_UNPRIVILEGED,
         capabilities: capabilities_.GatewayCapabilities = capabilities_.GatewayCapabilities.NONE,
-        auto_chunk_members: bool = True,
+        allowed_guild_ids: frozenset[int] | None = None,
+        auto_chunk_members: bool | None = None,
         logs: str | int | dict[str, typing.Any] | os.PathLike[str] | None = "INFO",
+        max_concurrent_requests: int | None = None,
         max_rate_limit: float = 300.0,
         max_retries: int = 3,
+        min_request_interval: float | None = None,
         proxy_settings: config_impl.ProxySettings | None = None,
+        token_type: applications.TokenType | str = applications.TokenType.BOT,
+        user_safe_defaults: bool | None = None,
         rest_url: str | None = None,
     ) -> None:
         # Beautification and logging
@@ -339,7 +354,18 @@ class GatewayBot(traits.GatewayBotAware):
         self._capabilities = capabilities
         self._proxy_settings = proxy_settings if proxy_settings is not None else config_impl.ProxySettings()
         self._token = token.strip()
-        self._token_id = applications.get_token_id(self._token)
+        self._token_type = applications.TokenType(token_type.title())
+        self._is_user = self._token_type is applications.TokenType.USER
+        self._allowed_guild_ids = allowed_guild_ids
+        if self._is_user:
+            self._capabilities |= capabilities_.GatewayCapabilities.AUTH_TOKEN_REFRESH
+        try:
+            self._token_id = applications.get_token_id(self._token)
+        except ValueError:
+            if self._token_type is applications.TokenType.BOT:
+                raise
+            # User and OAuth2 bearer tokens are opaque outside the standard three-segment shape.
+            self._token_id = snowflakes.Snowflake(0)
         self._dumps = dumps
         self._loads = loads
 
@@ -354,7 +380,7 @@ class GatewayBot(traits.GatewayBotAware):
         self._event_manager = event_manager_impl.EventManagerImpl(
             self._event_factory,
             self._intents,
-            auto_chunk_members=auto_chunk_members,
+            auto_chunk_members=not self._is_user if auto_chunk_members is None else auto_chunk_members,
             cache=self._cache,
         )
 
@@ -363,14 +389,17 @@ class GatewayBot(traits.GatewayBotAware):
             cache=self._cache,
             executor=self._executor,
             http_settings=self._http_settings,
+            max_concurrent_requests=max_concurrent_requests,
             max_rate_limit=max_rate_limit,
+            min_request_interval=min_request_interval,
             proxy_settings=self._proxy_settings,
+            user_safe_defaults=user_safe_defaults,
             dumps=dumps,
             loads=loads,
             rest_url=rest_url,
             max_retries=max_retries,
-            token=token,
-            token_type=applications.TokenType.BOT,
+            token=self._token,
+            token_type=self._token_type,
         )
 
         # We populate these on startup instead, as we need to possibly make some
@@ -380,7 +409,23 @@ class GatewayBot(traits.GatewayBotAware):
 
     @property
     def token_id(self) -> snowflakes.Snowflake:
+        """Account ID encoded in the token, or `0` for opaque bearer tokens."""
         return self._token_id
+
+    @property
+    def token_type(self) -> applications.TokenType:
+        """Token type this application was constructed with."""
+        return self._token_type
+
+    @property
+    def token(self) -> str:
+        """Current token, which may have been rotated by Discord since startup."""
+        return self._token
+
+    def _on_token_refresh(self, token: str) -> None:
+        self._token = token
+        self._rest.set_token(token)
+        _LOGGER.info("Discord rotated the auth token; using the new token for this session")
 
     @property
     @typing.override
@@ -920,12 +965,13 @@ class GatewayBot(traits.GatewayBotAware):
             [`None`][], which means the Discord-recommended count is used
             for your application instead.
 
-            Note that the sequence will be de-duplicated.
+            Note that the sequence will be de-duplicated. User tokens always
+            use a single shard, so both values are ignored for them.
         shard_count
             The number of shards to use in the entire distributed application.
 
             Defaults to [`None`][] which results in the count being
-            determined dynamically on startup.
+            determined dynamically on startup. Ignored for user tokens.
         startup_window_delay
             The time in seconds to wait in between shard startup windows.
         status
@@ -954,6 +1000,10 @@ class GatewayBot(traits.GatewayBotAware):
 
         _validate_activity(activity)
 
+        if self._is_user and status is presences.Status.ONLINE:
+            # User clients send "unknown" so the account keeps its current status instead of being forced online.
+            status = presences.Status.UNKNOWN
+
         start_time = time.time()
         self._closed_event = asyncio.Event()
         self._closing_event = asyncio.Event()
@@ -961,36 +1011,48 @@ class GatewayBot(traits.GatewayBotAware):
         self._rest.start()
 
         await self._event_manager.dispatch(self._event_factory.deserialize_starting_event(), return_tasks=True)
-        requirements = await self._rest.fetch_gateway_bot_info()
+        if self._is_user:
+            # /gateway/bot requires a bot token; user sessions always run a single shard.
+            if shard_count not in (None, 1) or shard_ids not in (None, (0,)):
+                _LOGGER.info(
+                    "user tokens always run one shard; ignoring shard_count=%s shard_ids=%s", shard_count, shard_ids
+                )
+            gateway_url = await self._rest.fetch_gateway_url()
+            shard_count = 1
+            shard_ids = (0,)
+            max_concurrency = 1
+        else:
+            requirements = await self._rest.fetch_gateway_bot_info()
+            gateway_url = requirements.url
 
-        if shard_count is None:
-            shard_count = requirements.shard_count
-        shard_ids = tuple(range(shard_count) if shard_ids is None else dict.fromkeys(shard_ids))
+            if shard_count is None:
+                shard_count = requirements.shard_count
+            shard_ids = tuple(range(shard_count) if shard_ids is None else dict.fromkeys(shard_ids))
 
-        if requirements.session_start_limit.remaining < len(shard_ids) and not ignore_session_start_limit:
-            _LOGGER.critical(
-                "would have started %s session%s, but you only have %s session%s remaining until %s. Starting more "
-                "sessions than you are allowed to start may result in your token being reset. To skip this message, "
-                "use bot.run(..., ignore_session_start_limit=True) or bot.start(..., ignore_session_start_limit=True)",
-                len(shard_ids),
-                "s" if len(shard_ids) != 1 else "",
+            if requirements.session_start_limit.remaining < len(shard_ids) and not ignore_session_start_limit:
+                _LOGGER.critical(
+                    "would have started %s session%s, but you only have %s session%s remaining until %s. Starting more "
+                    "sessions than you are allowed to start may result in your token being reset. To skip this message, "
+                    "use bot.run(..., ignore_session_start_limit=True) or bot.start(..., ignore_session_start_limit=True)",
+                    len(shard_ids),
+                    "s" if len(shard_ids) != 1 else "",
+                    requirements.session_start_limit.remaining,
+                    "s" if requirements.session_start_limit.remaining != 1 else "",
+                    requirements.session_start_limit.reset_at,
+                )
+                msg = "Attempted to start more sessions than were allowed in the given time-window"
+                raise RuntimeError(msg)
+
+            _LOGGER.info(
+                "you can start %s session%s before the next window which starts at %s; planning to start %s session%s... ",
                 requirements.session_start_limit.remaining,
                 "s" if requirements.session_start_limit.remaining != 1 else "",
                 requirements.session_start_limit.reset_at,
+                len(shard_ids),
+                "s" if len(shard_ids) != 1 else "",
             )
-            msg = "Attempted to start more sessions than were allowed in the given time-window"
-            raise RuntimeError(msg)
 
-        _LOGGER.info(
-            "you can start %s session%s before the next window which starts at %s; planning to start %s session%s... ",
-            requirements.session_start_limit.remaining,
-            "s" if requirements.session_start_limit.remaining != 1 else "",
-            requirements.session_start_limit.reset_at,
-            len(shard_ids),
-            "s" if len(shard_ids) != 1 else "",
-        )
-
-        max_concurrency = requirements.session_start_limit.max_concurrency
+            max_concurrency = requirements.session_start_limit.max_concurrency
         while shard_ids:
             window = shard_ids[:max_concurrency]
             shard_ids = shard_ids[max_concurrency:]
@@ -1024,7 +1086,7 @@ class GatewayBot(traits.GatewayBotAware):
                         large_threshold=large_threshold,
                         shard_id=shard_id,
                         shard_count=shard_count,
-                        url=requirements.url,
+                        url=gateway_url,
                     )
                     for shard_id in window
                 )
@@ -1342,8 +1404,11 @@ class GatewayBot(traits.GatewayBotAware):
             initial_status=status,
             large_threshold=large_threshold,
             shard_id=shard_id,
+            allowed_guild_ids=self._allowed_guild_ids,
             shard_count=shard_count,
             token=self._token,
+            token_type=self._token_type,
+            token_refresh_callback=self._on_token_refresh,
             url=url,
         )
         try:
@@ -1351,7 +1416,7 @@ class GatewayBot(traits.GatewayBotAware):
             await new_shard.start()
             end = time.time()
 
-        except Exception:
+        except BaseException:
             if new_shard.is_alive:
                 await new_shard.close()
 

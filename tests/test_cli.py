@@ -2,14 +2,80 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import types
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from cord_mcp import __version__
-from cord_mcp.cli import _resolve_stats_db_path, build_parser, main
+from cord_mcp.cli import _resolve_stats_db_path, _run_check_token, build_parser, main
+from cord_mcp.discord import errors
 from cord_mcp.store import MessageStore, StoredMessage
+from tests.mcp.conftest import make_bot_user
+
+
+def _check_token_rest_app(client: types.SimpleNamespace) -> type:
+    class FakeRESTApp:
+        async def start(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def acquire(self, *_args: object, **_kwargs: object) -> object:
+            @contextlib.asynccontextmanager
+            async def _client():  # type: ignore[no-untyped-def]
+                yield client
+
+            return _client()
+
+    return FakeRESTApp
+
+
+async def test_run_check_token_reports_type_and_identity(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = types.SimpleNamespace(
+        fetch_my_user=AsyncMock(return_value=make_bot_user()),
+        fetch_my_guilds=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr("cord_mcp.cli.RESTApp", _check_token_rest_app(client))
+
+    assert await _run_check_token("token", "bot") == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["token_type"] == "bot"
+    assert payload["guild_count"] == 0
+
+
+async def test_run_check_token_tolerates_missing_guilds_scope(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = types.SimpleNamespace(
+        fetch_my_user=AsyncMock(return_value=make_bot_user()),
+        fetch_my_guilds=AsyncMock(side_effect=errors.ForbiddenError("https://x", 403, {}, b"", "nope")),
+    )
+    monkeypatch.setattr("cord_mcp.cli.RESTApp", _check_token_rest_app(client))
+
+    assert await _run_check_token("token", "bot") == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["guilds"] is None
+    assert payload["guilds_error"] == "token lacks the 'guilds' scope"
+
+
+async def test_run_check_token_exits_two_on_api_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = types.SimpleNamespace(fetch_my_user=AsyncMock(side_effect=errors.HTTPError("bad")))
+    monkeypatch.setattr("cord_mcp.cli.RESTApp", _check_token_rest_app(client))
+
+    assert await _run_check_token("token", "bot") == 2
+
+    assert "Token check failed" in capsys.readouterr().err
 
 
 def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -176,6 +242,13 @@ def test_cli_root_flags_preserved_before_subcommands(monkeypatch: pytest.MonkeyP
     args_check = parser.parse_args(["--token", "my-secret-token", "check-token"])
     assert args_check.command == "check-token"
     assert args_check.token == "my-secret-token"
+
+    args_user = parser.parse_args(["--token-type", "user", "--rate-limit-mode", "safe"])
+    assert args_user.token_type == "user"
+    assert args_user.rate_limit_mode == "safe"
+
+    assert parser.parse_args(["serve", "--token-type", "user"]).token_type == "user"
+    assert parser.parse_args(["--token-type", "user", "serve"]).token_type == "user"
 
     env_db = tmp_path / "from_env.db"
     monkeypatch.setenv("CORD_MCP_DB_PATH", str(env_db))

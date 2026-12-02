@@ -237,6 +237,9 @@ async def test_engine_start_closes_store_and_rest_app_on_startup_failure(monkeyp
     closed_rest_app = False
 
     class _FakeRESTApp:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
         async def start(self) -> None:
             return None
 

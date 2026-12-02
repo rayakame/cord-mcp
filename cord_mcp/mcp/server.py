@@ -17,8 +17,8 @@ from cord_mcp.runtime.engine import CordMCPEngine
 __all__ = ["CORD_MCP_INSTRUCTIONS", "create_mcp_server"]
 
 CORD_MCP_INSTRUCTIONS = """\
-Cord MCP is a high-performance Discord Bot MCP server backed by a live Discord Gateway state cache, \
-full Discord API v10 REST client, and a local SQLite FTS5 full-text message index.
+Cord MCP is a high-performance Discord MCP server for bot and user tokens, backed by a live Discord Gateway \
+state cache, full Discord API v10 REST client, and a local SQLite FTS5 full-text message index.
 
 Recommended workflow:
 1. Discovery: Call `list_guilds` -> `get_channel_tree` (or read `discord://guilds` and \
@@ -120,7 +120,7 @@ def create_mcp_server(
     server: MCPServer[CordMCPEngine] = MCPServer(
         name=name,
         title="Cord MCP Discord MCP",
-        description="Full-featured Discord Bot API v10 MCP server with Gateway state cache and SQLite FTS5 search.",
+        description="Full-featured Discord API v10 MCP server for bot and user tokens with Gateway state cache and SQLite FTS5 search.",
         instructions=CORD_MCP_INSTRUCTIONS,
         version=__version__,
         log_level=log_level,

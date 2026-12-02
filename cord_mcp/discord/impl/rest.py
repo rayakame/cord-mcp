@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 import csv
 import datetime
+import functools
 import http
 import io
 import logging
@@ -79,6 +80,7 @@ from cord_mcp.discord import users as users_
 from cord_mcp.discord.api import rest as rest_api
 from cord_mcp.discord.api import special_endpoints
 from cord_mcp.discord.impl import buckets as buckets_impl
+from cord_mcp.discord.impl import client_properties as client_properties_impl
 from cord_mcp.discord.impl import config as config_impl
 from cord_mcp.discord.impl import rate_limits
 from cord_mcp.discord.impl import special_endpoints as special_endpoints_impl
@@ -95,7 +97,18 @@ _LOGGER: typing.Final[logging.Logger] = logging.getLogger("cord_mcp.discord.rest
 
 _APPLICATION_JSON: typing.Final[str] = "application/json"
 _TEXT_CSV: typing.Final[str] = "text/csv"
+_ACCEPT_HEADER: typing.Final[str] = sys.intern("Accept")
+_ACCEPT_LANGUAGE_HEADER: typing.Final[str] = sys.intern("Accept-Language")
 _AUTHORIZATION_HEADER: typing.Final[str] = sys.intern("Authorization")
+_ORIGIN_HEADER: typing.Final[str] = sys.intern("Origin")
+_REFERER_HEADER: typing.Final[str] = sys.intern("Referer")
+_SEC_FETCH_DEST_HEADER: typing.Final[str] = sys.intern("Sec-Fetch-Dest")
+_SEC_FETCH_MODE_HEADER: typing.Final[str] = sys.intern("Sec-Fetch-Mode")
+_SEC_FETCH_SITE_HEADER: typing.Final[str] = sys.intern("Sec-Fetch-Site")
+_X_DISCORD_LOCALE_HEADER: typing.Final[str] = sys.intern("X-Discord-Locale")
+_X_DISCORD_TIMEZONE_HEADER: typing.Final[str] = sys.intern("X-Discord-Timezone")
+_X_INSTALLATION_ID_HEADER: typing.Final[str] = sys.intern("X-Installation-ID")
+_X_SUPER_PROPERTIES_HEADER: typing.Final[str] = sys.intern("X-Super-Properties")
 _HTTP_USER_AGENT: typing.Final[str] = (
     f"DiscordBot ({about.__url__}, {about.__version__}) {about.__author__} "
     f"AIOHTTP/{aiohttp.__version__} "
@@ -164,9 +177,12 @@ class RESTApp(traits.ExecutorAware):
         "_executor",
         "_http_settings",
         "_loads",
+        "_max_concurrent_requests",
         "_max_retries",
+        "_min_request_interval",
         "_proxy_settings",
         "_url",
+        "_user_safe_defaults",
     )
 
     def __init__(
@@ -176,9 +192,12 @@ class RESTApp(traits.ExecutorAware):
         http_settings: config_impl.HTTPSettings | None = None,
         dumps: data_binding.JSONEncoder = data_binding.default_json_dumps,
         loads: data_binding.JSONDecoder = data_binding.default_json_loads,
+        max_concurrent_requests: int | None = None,
         max_rate_limit: float = 300.0,
         max_retries: int = 3,
+        min_request_interval: float | None = None,
         proxy_settings: config_impl.ProxySettings | None = None,
+        user_safe_defaults: bool | None = None,
         url: str | None = None,
     ) -> None:
         self._http_settings = config_impl.HTTPSettings() if http_settings is None else http_settings
@@ -187,6 +206,9 @@ class RESTApp(traits.ExecutorAware):
         self._dumps = dumps
         self._executor = executor
         self._max_retries = max_retries
+        self._max_concurrent_requests = max_concurrent_requests
+        self._min_request_interval = min_request_interval
+        self._user_safe_defaults = user_safe_defaults
         self._url = url
         self._bucket_manager = buckets_impl.RESTBucketManager(max_rate_limit)
         self._client_session: aiohttp.ClientSession | None = None
@@ -261,11 +283,11 @@ class RESTApp(traits.ExecutorAware):
         Parameters
         ----------
         token
-            The bot or bearer token. If no token is to be used,
+            The bot, user, or bearer token. If no token is to be used,
             this can be undefined.
         token_type
             The type of token in use. This should only be passed when [`str`][]
-            is passed for `token`, can be `"Bot"` or `"Bearer"` and will be
+            is passed for `token`, can be `"Bot"`, `"User"`, or `"Bearer"` and will be
             defaulted to `"Bearer"` in this situation.
 
             This should be left as [`None`][] when [`None`][] is passed for
@@ -295,8 +317,11 @@ class RESTApp(traits.ExecutorAware):
             cache=None,
             executor=self._executor,
             http_settings=self._http_settings,
+            max_concurrent_requests=self._max_concurrent_requests,
             max_retries=self._max_retries,
+            min_request_interval=self._min_request_interval,
             proxy_settings=self._proxy_settings,
+            user_safe_defaults=self._user_safe_defaults,
             loads=self._loads,
             dumps=self._dumps,
             token=token,
@@ -307,6 +332,28 @@ class RESTApp(traits.ExecutorAware):
             client_session=self._client_session,
             client_session_owner=False,
         )
+
+
+@functools.cache
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _local_timezone() -> str:
+    timezone = os.environ.get("TZ", "").strip().lstrip(":")
+    if timezone and "/" in timezone and not timezone.startswith("/"):
+        return timezone
+    try:
+        with open("/etc/timezone", encoding="utf-8") as file:
+            timezone = file.read().strip()
+    except OSError:
+        return "UTC"
+    return timezone if timezone and "/" in timezone and not timezone.startswith("/") else "UTC"
 
 
 def _stringify_http_message(headers: data_binding.Headers, body: bytes | None) -> str:
@@ -487,12 +534,17 @@ class RESTClientImpl(rest_api.RESTClient):
         "_dumps",
         "_executor",
         "_http_settings",
+        "_last_request_at",
         "_loads",
+        "_max_concurrent_requests",
         "_max_retries",
+        "_min_request_interval",
         "_proxy_settings",
+        "_request_semaphore",
         "_rest_url",
         "_token",
         "_token_type",
+        "_user_safe_defaults",
     )
 
     def __init__(
@@ -505,9 +557,12 @@ class RESTClientImpl(rest_api.RESTClient):
         bucket_manager_owner: bool = True,
         client_session: aiohttp.ClientSession | None = None,
         client_session_owner: bool = True,
+        max_concurrent_requests: int | None = None,
         max_rate_limit: float = 300.0,
         max_retries: int = 3,
+        min_request_interval: float | None = None,
         proxy_settings: config_impl.ProxySettings,
+        user_safe_defaults: bool | None = None,
         dumps: data_binding.JSONEncoder = data_binding.default_json_dumps,
         loads: data_binding.JSONDecoder = data_binding.default_json_loads,
         token: str | None,
@@ -543,6 +598,10 @@ class RESTClientImpl(rest_api.RESTClient):
         self._client_session = client_session
         self._client_session_owner = client_session_owner
         self._close_event: asyncio.Event | None = None
+        self._max_concurrent_requests = max_concurrent_requests
+        self._min_request_interval = min_request_interval
+        self._request_semaphore: asyncio.Semaphore | None = None
+        self._last_request_at = 0.0
 
         self._token: str | None = None
         self._token_type: str | None = None
@@ -551,8 +610,16 @@ class RESTClientImpl(rest_api.RESTClient):
                 msg = "Token type required when a str is passed for `token`"
                 raise ValueError(msg)
 
-            self._token = f"{token_type.title()} {token}"
-            self._token_type = applications.TokenType(token_type.title())
+            resolved_token_type = applications.TokenType(token_type.title())
+            self._token = (
+                token if resolved_token_type == applications.TokenType.USER else f"{token_type.title()} {token}"
+            )
+            self._token_type = resolved_token_type
+            if user_safe_defaults or (
+                user_safe_defaults is None
+                and resolved_token_type in (applications.TokenType.USER, applications.TokenType.BEARER)
+            ):
+                self.apply_safe_defaults()
 
         # While passing files.URL for rest_url is not officially supported, this is still
         # casted to string here to avoid confusing issues passing a URL here could lead to.
@@ -577,6 +644,24 @@ class RESTClientImpl(rest_api.RESTClient):
     @typing.override
     def token_type(self) -> str | applications.TokenType | None:
         return self._token_type
+
+    def apply_safe_defaults(self) -> None:
+        """Apply conservative pacing where no explicit values were given."""
+        if self._max_concurrent_requests is None:
+            self._max_concurrent_requests = 2
+        if self._min_request_interval is None:
+            self._min_request_interval = 0.1
+        if self._bucket_manager.max_rate_limit < 900.0:
+            self._bucket_manager.max_rate_limit = 900.0
+        if self._close_event is not None and self._request_semaphore is None and self._max_concurrent_requests:
+            self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
+
+    def set_token(self, token: str) -> None:
+        """Replace the authentication token, e.g. after Discord rotated it in `READY`."""
+        if self._token_type in (None, applications.TokenType.USER):
+            self._token = token
+        else:
+            self._token = f"{self._token_type} {token}"
 
     @typing.override
     async def close(self) -> None:
@@ -614,6 +699,8 @@ class RESTClientImpl(rest_api.RESTClient):
         asyncio.get_running_loop()
 
         self._close_event = asyncio.Event()
+        if self._max_concurrent_requests is not None and self._max_concurrent_requests > 0:
+            self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
 
         if self._client_session_owner:
             self._client_session = net.create_client_session(
@@ -692,6 +779,52 @@ class RESTClientImpl(rest_api.RESTClient):
         auth: serde.UnsetNoneOr[str] = msgspec.UNSET,
         expect_json: bool = True,
     ) -> data_binding.JSONObject | data_binding.JSONArray | bytes | None:
+        return await self._request_inner(
+            compiled_route,
+            query=query,
+            form_builder=form_builder,
+            json=json,
+            reason=reason,
+            auth=auth,
+            expect_json=expect_json,
+        )
+
+    @contextlib.asynccontextmanager
+    async def _request_slot(self) -> typing.AsyncGenerator[None]:
+        semaphore = self._request_semaphore
+        if semaphore is not None:
+            async with semaphore:
+                await self._pace_request()
+                yield
+            return
+
+        await self._pace_request()
+        yield
+
+    async def _pace_request(self) -> None:
+        interval = self._min_request_interval
+        if not interval or interval <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        scheduled = max(now, self._last_request_at + interval)
+        self._last_request_at = scheduled
+        delay = scheduled - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    @typing.final
+    async def _request_inner(
+        self,
+        compiled_route: routes.CompiledRoute,
+        *,
+        query: data_binding.StringMapBuilder | None = None,
+        form_builder: data_binding.URLEncodedFormBuilder | None = None,
+        json: data_binding.JSONObjectBuilder | data_binding.JSONArray | None = None,
+        reason: serde.UnsetOr[str] = msgspec.UNSET,
+        auth: serde.UnsetNoneOr[str] = msgspec.UNSET,
+        expect_json: bool = True,
+    ) -> data_binding.JSONObject | data_binding.JSONArray | bytes | None:
         # Make a ratelimit-protected HTTP request to an endpoint and expect some form of
         # JSON response, unless `expect_json` is `False`, in which case the raw body is
         # returned instead.
@@ -702,12 +835,30 @@ class RESTClientImpl(rest_api.RESTClient):
         assert self._client_session is not None  # This will never be None here
 
         headers = data_binding.StringMapBuilder()
-        headers.put(_USER_AGENT_HEADER, _HTTP_USER_AGENT)
+        if self._token_type is applications.TokenType.USER:
+            properties = await client_properties_impl.get_client_properties()
+            headers.put(_USER_AGENT_HEADER, properties.user_agent)
+            headers.put(_X_SUPER_PROPERTIES_HEADER, properties.encoded_super_properties)
+            headers.put(_X_DISCORD_LOCALE_HEADER, "en-US")
+            headers.put(_X_DISCORD_TIMEZONE_HEADER, _local_timezone())
+            headers.put(_ACCEPT_HEADER, "*/*")
+            headers.put(_ACCEPT_LANGUAGE_HEADER, "en-US,en;q=0.9")
+            headers.put(_ORIGIN_HEADER, "https://discord.com")
+            headers.put(_REFERER_HEADER, "https://discord.com/channels/@me")
+            headers.put(_SEC_FETCH_DEST_HEADER, "empty")
+            headers.put(_SEC_FETCH_MODE_HEADER, "cors")
+            headers.put(_SEC_FETCH_SITE_HEADER, "same-origin")
+            headers.put(_X_INSTALLATION_ID_HEADER, properties.installation_id)
+            for name, value in properties.client_hints.items():
+                headers.put(name, value)
+        else:
+            headers.put(_USER_AGENT_HEADER, _HTTP_USER_AGENT)
         # As per the docs, UTF-8 characters are only supported here if it's url-encoded.
         headers.put(_X_AUDIT_LOG_REASON_HEADER, reason, conversion=urllib.parse.quote)
 
         if auth is msgspec.UNSET:
             auth = self._token
+        bucket_auth = "user" if self._token_type is applications.TokenType.USER and auth == self._token else auth
 
         if auth:
             headers[_AUTHORIZATION_HEADER] = auth
@@ -738,7 +889,7 @@ class RESTClientImpl(rest_api.RESTClient):
 
                     if compiled_route.route.has_ratelimits:
                         await request_stack.enter_async_context(
-                            self._bucket_manager.acquire_bucket(compiled_route, auth)
+                            self._bucket_manager.acquire_bucket(compiled_route, bucket_auth)
                         )
 
                     if trace_logging_enabled:
@@ -754,20 +905,23 @@ class RESTClientImpl(rest_api.RESTClient):
                         start = time.time()
 
                     # Make the request.
-                    response = await response_stack.enter_async_context(
-                        self._client_session.request(
-                            compiled_route.method,
-                            url,
-                            headers=headers,
-                            params=query,
-                            data=data,
-                            allow_redirects=self._http_settings.max_redirects is not None,
-                            # Ignored by aiohttp when redirects are disabled, but it must be an int
-                            max_redirects=self._http_settings.max_redirects or 0,
-                            proxy=self._proxy_settings.url,
-                            proxy_headers=self._proxy_settings.all_headers,
+                    async with self._request_slot():
+                        response = await response_stack.enter_async_context(
+                            self._client_session.request(
+                                compiled_route.method,
+                                url,
+                                headers=headers,
+                                params=query,
+                                data=data,
+                                allow_redirects=self._http_settings.max_redirects is not None,
+                                # Ignored by aiohttp when redirects are disabled, but it must be an int
+                                max_redirects=self._http_settings.max_redirects or 0,
+                                proxy=self._proxy_settings.url,
+                                proxy_headers=self._proxy_settings.all_headers,
+                            )
                         )
-                    )
+                        if hasattr(response, "read"):
+                            await response.read()
 
                     if trace_logging_enabled:
                         time_taken = (time.time() - start) * 1_000  # pyright: ignore[reportPossiblyUnboundVariable]
@@ -782,7 +936,7 @@ class RESTClientImpl(rest_api.RESTClient):
                         )
 
                     # Ensure we are not rate limited, and update rate limiting headers where appropriate.
-                    time_before_retry = await self._parse_ratelimits(compiled_route, auth, response)
+                    time_before_retry = await self._parse_ratelimits(compiled_route, bucket_auth, response)
 
                 except (TimeoutError, aiohttp.ClientConnectionError) as ex:
                     if retry_count >= self._max_retries:
@@ -807,6 +961,9 @@ class RESTClientImpl(rest_api.RESTClient):
                     await request_stack.aclose()
 
                 if time_before_retry is not None:
+                    if retry_count >= self._max_retries:
+                        raise await net.generate_error_response(response)
+                    retry_count += 1
                     await asyncio.sleep(time_before_retry)
                     continue
 
@@ -918,6 +1075,10 @@ class RESTClientImpl(rest_api.RESTClient):
             return 0
 
         if response.content_type != _APPLICATION_JSON:
+            retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
+            if retry_after is not None and retry_after <= self._bucket_manager.max_rate_limit:
+                _LOGGER.warning("Cloudflare rate limit, backing off for %.2fs", retry_after)
+                return retry_after
             # We don't know exactly what this could imply. It is likely Cloudflare interfering
             # but I'd rather we just give up than do something resulting in multiple failed
             # requests repeatedly.
@@ -933,6 +1094,10 @@ class RESTClientImpl(rest_api.RESTClient):
         assert isinstance(raw_body, dict)
         body = typing.cast("data_binding.JSONObject", raw_body)
         if "retry_after" not in body:
+            retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
+            if retry_after is not None and retry_after <= self._bucket_manager.max_rate_limit:
+                _LOGGER.warning("Cloudflare rate limit, backing off for %.2fs", retry_after)
+                return retry_after
             # This is most probably a Cloudflare ban, so just output the entire
             # body to the console and abort the request.
             raise errors.HTTPResponseError(

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
 
 from cord_mcp.discord.channels import ChannelFlag, PermissionOverwriteType
 from cord_mcp.discord.emojis import CustomEmoji
@@ -15,6 +18,7 @@ from cord_mcp.store.models import SearchQuery
 from tests.mcp.conftest import (
     ARCHIVED_PRIV_THREAD_ID,
     ARCHIVED_PUB_THREAD_ID,
+    BOT_ID,
     CAT_ID,
     CH_FORUM_ID,
     CH_NEWS_ID,
@@ -37,6 +41,7 @@ from tests.mcp.conftest import (
     call_tool_json,
     make_message,
     make_public_thread,
+    make_user,
 )
 
 # ---------------------------------------------------------------------------
@@ -311,6 +316,57 @@ async def test_forward_edit_delete_bulk_delete_pins_reactions_poll_typing_crossp
 # ---------------------------------------------------------------------------
 # 2. All 12 `channels_threads` Tools
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("token_type", ["user", "bearer"])
+async def test_edit_message_user_token_rejects_foreign_author(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, token_type: str
+) -> None:
+    engine._token_type = token_type  # type: ignore[assignment]
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+
+    result = await mcp_client.call_tool(
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "nope"},
+    )
+
+    assert result.is_error is True
+    assert "authenticated account" in result.content[0].text
+
+
+async def test_edit_message_user_token_allows_own_message(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    assert engine.me is not None
+    assert engine.me.id == BOT_ID
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user(user_id=BOT_ID)))
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+
+
+async def test_end_poll_user_token_checks_author(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+    foreign = await mcp_client.call_tool("end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+    assert foreign.is_error is True
+    assert "authenticated account" in foreign.content[0].text
+
+    spec_rest_client.fetch_message.side_effect = AsyncMock(
+        return_value=make_message(message_id=MSG_POLL_ID, author=make_user(user_id=BOT_ID))
+    )
+    spec_rest_client.end_poll.return_value = sample_entities["msg_poll"]
+    own = await call_tool_json(mcp_client, "end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+    assert own["id"] == str(MSG_POLL_ID)
 
 
 async def test_channels_crud_reorder_and_permission_overwrites(

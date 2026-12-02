@@ -560,6 +560,8 @@ class TestLifetimeMessageReactionShardVoiceStagePollAutoModSoundboardEvents:
         )
         assert ready.my_user.id == 999
         assert ready.unavailable_guilds == [snowflakes.Snowflake(1)]
+        assert ready.application_id == 999
+        assert ready.application_flags == applications.ApplicationFlags.VERIFIED_FOR_GUILD_PRESENCES
 
         chunk = factory.deserialize_guild_member_chunk_event(
             mock_shard,
@@ -717,3 +719,20 @@ class TestLifetimeMessageReactionShardVoiceStagePollAutoModSoundboardEvents:
             ),
             soundboard_events.SoundboardSoundsEvent,
         )
+
+    def test_deserialize_ready_event_without_application(
+        self, factory: event_factory_.EventFactoryImpl, mock_shard: mock.Mock
+    ) -> None:
+        ready = factory.deserialize_ready_event(
+            mock_shard,
+            {
+                "v": 10,
+                "resume_gateway_url": "wss://gateway.discord.gg",
+                "session_id": "sess",
+                "user": _own_user_payload(),
+                "guilds": [{"id": "1", "unavailable": True}],
+            },
+        )
+
+        assert ready.application_id is None
+        assert ready.application_flags == applications.ApplicationFlags(0)
