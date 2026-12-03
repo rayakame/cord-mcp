@@ -614,6 +614,27 @@ def test_impl_parameters_match_abstract_api(name):
 
 @pytest.mark.usefixtures("serde_spy")
 class TestRESTClientImpl:
+    @pytest.mark.parametrize("token_type", ["Bot", "User"])
+    def test_bucket_key_is_shared_by_tokens_of_one_account(self, token_type):
+        def client(token):
+            return rest.RESTClientImpl(
+                cache=None,
+                executor=None,
+                http_settings=config.HTTPSettings(),
+                proxy_settings=config.ProxySettings(),
+                token=token,
+                token_type=token_type,
+                rest_url=None,
+            )
+
+        account = base64.b64encode(b"111111111111111111").decode()
+        other = base64.b64encode(b"222222222222222222").decode()
+
+        old, rotated = client(f"{account}.AAAAAA.old"), client(f"{account}.BBBBBB.rotated")
+
+        assert old._bucket_auth_key == rotated._bucket_auth_key
+        assert client(f"{other}.AAAAAA.old")._bucket_auth_key != old._bucket_auth_key
+
     def test__init__when_token_is_None_sets_token_to_None(self):
         obj = rest.RESTClientImpl(
             cache=None,

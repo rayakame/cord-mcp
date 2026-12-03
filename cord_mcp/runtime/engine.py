@@ -18,7 +18,7 @@ from cord_mcp.config import ConnectionMode, CordMCPConfig
 from cord_mcp.discord import serde
 from cord_mcp.discord.api.cache import Cache
 from cord_mcp.discord.api.rest import RESTClient
-from cord_mcp.discord.applications import TokenType, get_token_id
+from cord_mcp.discord.applications import TokenType
 from cord_mcp.discord.channels import (
     ChannelType,
     GuildChannel,
@@ -238,13 +238,6 @@ def _as_token_type(value: object) -> ResolvedTokenType | None:
             return "bearer"
         case _:
             return None
-
-
-def _token_account(token: str) -> Snowflake | None:
-    try:
-        return get_token_id(token)
-    except ValueError:
-        return None
 
 
 def _reprobe_delay(attempt: int) -> float:
@@ -587,20 +580,6 @@ class CordMCPEngine:
                     f"Create it with token_type={resolved.title()!r}."
                 )
                 raise ValueError(msg)
-        bot_token = getattr(self._bot, "token", None) if self._injected_bot else None
-        if (
-            resolved == "user"
-            and self._mode == "gateway"
-            and self._rest_client is not getattr(self._bot, "rest", None)
-            and isinstance(bot_token, str)
-            and _token_account(bot_token) != _token_account(self._token)
-        ):
-            # A user bot hands rotated tokens to the separate REST client, which must stay on one account.
-            msg = (
-                "The injected GatewayBot is logged in to another account than the configured token; "
-                "inject a GatewayBot and REST client of the same account."
-            )
-            raise ValueError(msg)
 
     def _start_injected_rest(self) -> None:
         # Only a client passed as rest_client; an injected bot starts and closes its own REST client.
@@ -722,10 +701,8 @@ class CordMCPEngine:
             raise
 
     def _on_token_rotated(self, token: str) -> None:
+        # The bot already updated its own REST client; an injected one is the caller's and may hold another account.
         self._token = token
-        bot_rest = getattr(self._token_refresh_bot, "rest", None)
-        if self._rest_client is not None and self._rest_client is not bot_rest:
-            self._rest_client.set_token(token)
 
     def _wire_token_refresh(self, bot: GatewayBot) -> None:
         if self._token_refresh_bot is not bot:

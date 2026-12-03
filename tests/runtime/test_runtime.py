@@ -1461,7 +1461,7 @@ async def test_user_typed_injected_bot_uses_all_intents_and_user_transport() -> 
     await bot_engine.close()
 
 
-async def test_rotated_token_reaches_separate_rest_client_and_later_sessions() -> None:
+async def test_rotated_token_reaches_later_sessions_but_not_an_injected_rest_client() -> None:
     rest = MagicMock()
     cfg = CordMCPConfig(token="old.token.value", token_type="user", mode="gateway", db_path=":memory:")
     engine = CordMCPEngine(cfg, rest_client=rest)
@@ -1471,7 +1471,7 @@ async def test_rotated_token_reaches_separate_rest_client_and_later_sessions() -
 
     bot._handle_rotated_token("new.token.value")
 
-    rest.set_token.assert_called_once_with("new.token.value")
+    rest.set_token.assert_not_called()
     assert engine._create_gateway_bot(Intents.ALL).token == "new.token.value"
     assert (await engine.get_status())["token_rotated"] is True
     await engine.close()
@@ -1602,7 +1602,7 @@ def _user_token(account_id: int, rest: str) -> str:
     return f"{base64.b64encode(str(account_id).encode()).decode().rstrip('=')}.{rest}"
 
 
-async def test_injected_user_bot_of_another_account_is_rejected_before_its_token_reaches_the_rest_client() -> None:
+async def test_injected_user_bot_of_another_account_never_hands_its_token_to_the_rest_client() -> None:
     separate_rest = MagicMock()
     separate_rest.fetch_my_user = AsyncMock(return_value=_make_own_user())
     bot = FakeGatewayBot(rest=MagicMock(), cache=FakeCache(), me=_make_own_user(), token_type=TokenType.USER)
@@ -1615,13 +1615,11 @@ async def test_injected_user_bot_of_another_account_is_rejected_before_its_token
         mode="gateway",
         db_path=":memory:",
     )
-    engine = CordMCPEngine(cfg, rest_client=separate_rest, gateway_bot=bot)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="another account"):
-        await engine.start()
+    async with CordMCPEngine(cfg, rest_client=separate_rest, gateway_bot=bot):  # type: ignore[arg-type]
+        for listener in bot.token_refresh_listeners:
+            listener(_user_token(111111111111111111, "CCCCCC.rotated"))
 
     separate_rest.set_token.assert_not_called()
-    assert bot.token_refresh_listeners == []
-    assert bot._listeners == []
 
 
 async def test_injected_user_bot_keeps_one_rotation_listener_across_restarts() -> None:
@@ -1653,7 +1651,7 @@ async def test_engine_adopts_the_token_of_an_injected_bot_that_rotated_before_st
     )
     async with CordMCPEngine(cfg, rest_client=separate_rest, gateway_bot=bot) as engine:  # type: ignore[arg-type]
         assert (await engine.get_status())["token_rotated"] is True
-        separate_rest.set_token.assert_called_once_with(rotated)
+        separate_rest.set_token.assert_not_called()
         assert engine._create_gateway_bot(Intents.ALL).token == rotated
 
 

@@ -371,6 +371,14 @@ def _is_used_up_bucket(headers: typing.Mapping[str, str]) -> bool:
         return False
 
 
+def _bucket_auth_key(token: str) -> str:
+    # Discord rate-limits per account, so every token of one account must share its buckets.
+    try:
+        return f"account:{applications.get_token_id(token)}"
+    except ValueError:
+        return f"token:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+
+
 def _stringify_http_message(headers: data_binding.Headers, body: bytes | None) -> str:
     string = "\n".join(
         f"    {name}: {value}" if name != _AUTHORIZATION_HEADER else f"    {name}: **REDACTED TOKEN**"
@@ -641,7 +649,7 @@ class RESTClientImpl(rest_api.RESTClient):
                 raise ValueError(msg)
 
             resolved_token_type = applications.TokenType(token_type.title())
-            self._bucket_auth_key = f"token:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+            self._bucket_auth_key = _bucket_auth_key(token)
             self._token = (
                 token if resolved_token_type == applications.TokenType.USER else f"{token_type.title()} {token}"
             )
