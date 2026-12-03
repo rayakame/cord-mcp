@@ -42,7 +42,7 @@ class TestRESTBucket:
 
     @pytest.mark.asyncio
     async def test_usage_when_unknown(self, compiled_route):
-        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, mock.Mock(), float("inf"))
+        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, float("inf"))
         bucket._is_unknown = True
 
         with mock.patch.object(rate_limits.WindowedBurstRateLimiter, "acquire") as mock_ratelimit_acquire:
@@ -54,20 +54,18 @@ class TestRESTBucket:
 
     @pytest.mark.asyncio
     async def test_usage_when_resolved(self, compiled_route):
-        global_ratelimit = mock.Mock(acquire=mock.AsyncMock(), reset_at=None)
-        bucket = buckets.RESTBucket("resolved bucket", compiled_route, global_ratelimit, float("inf"))
+        bucket = buckets.RESTBucket("resolved bucket", compiled_route, float("inf"))
         bucket._is_unknown = False
 
         with mock.patch.object(rate_limits.WindowedBurstRateLimiter, "acquire") as mock_ratelimit_acquire:
             async with bucket:
                 assert bucket._in_transit == 1
                 mock_ratelimit_acquire.assert_called_once_with()
-                global_ratelimit.acquire.assert_called_once_with()
 
         assert bucket._in_transit == 0
 
     def test_update_rate_limit_when_no_issues(self, compiled_route):
-        bucket = buckets.RESTBucket("updating ratelimit test", compiled_route, mock.Mock(), float("inf"))
+        bucket = buckets.RESTBucket("updating ratelimit test", compiled_route, float("inf"))
         now = time.time()
 
         bucket.remaining = 1
@@ -86,7 +84,7 @@ class TestRESTBucket:
         assert bucket.period == 2
 
     def test_update_rate_limit_when_period_far_apart(self, compiled_route):
-        bucket = buckets.RESTBucket("updating ratelimit test", compiled_route, mock.Mock(), float("inf"))
+        bucket = buckets.RESTBucket("updating ratelimit test", compiled_route, float("inf"))
         now = 12123123
 
         bucket.remaining = 1
@@ -109,7 +107,7 @@ class TestRESTBucket:
 
     @pytest.mark.asyncio
     async def test_acquire_when_too_long_ratelimit(self, compiled_route):
-        bucket = buckets.RESTBucket("spaghetti", compiled_route, mock.Mock(), 60)
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, 60)
         bucket.move_at = time.time() + 999999999999999999999999999
         bucket._is_unknown = False
 
@@ -122,27 +120,8 @@ class TestRESTBucket:
         assert bucket._in_transit == 0
 
     @pytest.mark.asyncio
-    async def test_acquire_when_too_long_global_ratelimit(self, compiled_route):
-        global_ratelimit = mock.Mock(reset_at=time.time() + 999999999999999999999999999)
-
-        bucket = buckets.RESTBucket("spaghetti", compiled_route, global_ratelimit, 1)
-        bucket._is_unknown = False
-
-        with (
-            mock.patch.object(rate_limits.WindowedBurstRateLimiter, "acquire") as super_acquire,
-            pytest.raises(errors.RateLimitTooLongError),
-        ):
-            await bucket.acquire()
-
-        assert bucket._in_transit == 0
-        super_acquire.assert_called_once_with()
-        global_ratelimit.acquire.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_acquire_when_unknown_bucket(self, compiled_route):
-        global_ratelimit = mock.Mock(acquire=mock.AsyncMock(), reset_at=None)
-
-        bucket = buckets.RESTBucket("UNKNOWN", compiled_route, global_ratelimit, float("inf"))
+        bucket = buckets.RESTBucket("UNKNOWN", compiled_route, float("inf"))
         assert bucket._in_transit == 0
 
         with mock.patch.object(rate_limits.WindowedBurstRateLimiter, "acquire") as super_acquire:
@@ -150,12 +129,10 @@ class TestRESTBucket:
 
         assert bucket._in_transit == 1
         super_acquire.assert_not_called()
-        global_ratelimit.acquire.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_acquire_when_resolved_bucket(self, compiled_route):
-        global_ratelimit = mock.Mock(acquire=mock.AsyncMock(), reset_at=None)
-        bucket = buckets.RESTBucket("spaghetti", compiled_route, global_ratelimit, float("inf"))
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
         bucket._is_unknown = False
 
         with mock.patch.object(rate_limits.WindowedBurstRateLimiter, "acquire") as super_acquire:
@@ -163,10 +140,159 @@ class TestRESTBucket:
 
         assert bucket._in_transit == 1
         super_acquire.assert_awaited_once_with()
-        global_ratelimit.acquire.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_requests_cancelled_on_the_window_free_their_transit_slot(self, compiled_route):
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
+        bucket._is_unknown = False
+        bucket.limit = 2
+        bucket.remaining = 0
+        bucket.period = 0.05
+        bucket.move_at = time.time() + 0.05
+        waiters = [asyncio.create_task(bucket.acquire()) for _ in range(2)]
+        await asyncio.sleep(0)
+        assert bucket._in_transit == 2
+
+        for waiter in waiters:
+            waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+        assert bucket._in_transit == 0
+        async with asyncio.timeout(1):
+            async with bucket:
+                assert bucket._in_transit == 1
+        assert bucket._in_transit == 0
+        bucket.close()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_transit_waiter_does_not_strand_the_next_one(self, compiled_route):
+        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, float("inf"))
+        await bucket.acquire()
+        cancelled = asyncio.create_task(bucket.acquire())
+        waiting = asyncio.create_task(bucket.acquire())
+        await asyncio.sleep(0)
+
+        cancelled.cancel()
+        bucket.release()
+
+        async with asyncio.timeout(1):
+            await waiting
+        assert cancelled.cancelled()
+        assert bucket._in_transit == 1
+
+    @pytest.mark.asyncio
+    async def test_request_cancelled_on_the_window_wakes_the_transit_waiter(self, compiled_route):
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
+        bucket._is_unknown = False
+        bucket.limit = 1
+        bucket.remaining = 0
+        bucket.period = 0.05
+        bucket.move_at = time.time() + 0.05
+        on_window = asyncio.create_task(bucket.acquire())
+        await asyncio.sleep(0)
+        on_transit = asyncio.create_task(bucket.acquire())
+        await asyncio.sleep(0)
+        assert bucket._transit_complete_event is not None
+
+        on_window.cancel()
+
+        async with asyncio.timeout(1):
+            await on_transit
+        assert on_window.cancelled()
+        assert bucket._in_transit == 1
+        bucket.close()
+
+    @pytest.mark.asyncio
+    async def test_release_after_a_limit_decrease_waits_for_the_new_limit(self, compiled_route):
+        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, float("inf"))
+        bucket.limit = 3
+        for _ in range(3):
+            await bucket.acquire()
+        waiting = asyncio.create_task(bucket.acquire())
+        await asyncio.sleep(0)
+        bucket.limit = 1
+
+        bucket.release()
+        bucket.release()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert not waiting.done()
+        assert bucket._in_transit == 1
+
+        bucket.release()
+        async with asyncio.timeout(1):
+            await waiting
+        assert bucket._in_transit == 1
+
+    @pytest.mark.parametrize("reset_after", [0.0, -1.0])
+    def test_window_without_a_period_refills_instead_of_dividing_by_zero(self, compiled_route, reset_after):
+        now = time.time()
+        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, float("inf"))
+        bucket.resolve("abc", 4, 5, now, reset_after)
+        bucket.remaining = 0
+
+        assert not bucket.is_rate_limited(now + 0.01)
+        assert bucket.remaining == 5
+        assert bucket.move_at == now + 0.01
+        assert bucket._out_of_sync is True
+
+    def test_get_time_until_increase_on_an_out_of_sync_window(self, compiled_route):
+        now = time.time()
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
+        bucket._is_unknown = False
+        bucket._out_of_sync = True
+        bucket.limit = 2
+        bucket.remaining = 0
+        bucket.period = 0.5
+        bucket.move_at = now - 0.45
+
+        assert bucket.get_time_until_increase(now) == pytest.approx(0.05)
+
+    @pytest.mark.asyncio
+    async def test_out_of_sync_window_releases_one_period_after_it_was_due_to_move(self, compiled_route):
+        loop = asyncio.get_running_loop()
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
+        bucket._is_unknown = False
+        bucket._out_of_sync = True
+        bucket.limit = 2
+        bucket.remaining = 0
+        bucket.period = 0.5
+        bucket.move_at = time.time() - 0.45
+        started = loop.time()
+
+        async with asyncio.timeout(1):
+            await bucket.acquire()
+
+        assert 0.04 <= loop.time() - started < 0.2
+        bucket.close()
+
+    @pytest.mark.asyncio
+    async def test_waiting_on_an_out_of_sync_window_does_not_block_the_event_loop(self, compiled_route):
+        loop = asyncio.get_running_loop()
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
+        bucket._is_unknown = False
+        bucket._out_of_sync = True
+        bucket.limit = 2
+        bucket.remaining = 0
+        bucket.period = 0.3
+        bucket.move_at = time.time() + 0.05
+        started = loop.time()
+        waiting = asyncio.create_task(bucket.acquire())
+        lags: list[float] = []
+
+        while not waiting.done():
+            before = loop.time()
+            await asyncio.sleep(0.01)
+            lags.append(loop.time() - before)
+
+        await waiting
+        assert max(lags) < 0.1
+        assert loop.time() - started >= 0.3
+        bucket.close()
 
     def test_resolve_when_not_unknown(self, compiled_route):
-        bucket = buckets.RESTBucket("spaghetti", compiled_route, mock.Mock(), float("inf"))
+        bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
         bucket._is_unknown = False
 
         with pytest.raises(RuntimeError, match=r"Cannot resolve known bucket"):
@@ -175,7 +301,7 @@ class TestRESTBucket:
         assert bucket.name == "spaghetti"
 
     def test_resolve(self, compiled_route):
-        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, mock.Mock(), float("inf"))
+        bucket = buckets.RESTBucket(buckets.UNKNOWN_HASH, compiled_route, float("inf"))
 
         bucket.resolve("test", 1, 3, 123123124, 4)
 
@@ -198,6 +324,112 @@ class TestRESTBucketManager:
         bucket_manager._max_rate_limit = object()
 
         assert bucket_manager.max_rate_limit is bucket_manager._max_rate_limit
+
+    @pytest.mark.asyncio
+    async def test_max_rate_limit_setter_applies_to_existing_buckets(self, bucket_manager):
+        route = routes.Route("GET", "/foo/{channel}").compile(channel=1)
+        bucket_manager.update_rate_limits(route, "auth", "abc", 0, 2, time.time() + 600, 600)
+        bucket = bucket_manager.acquire_bucket(route, "auth")
+        assert isinstance(bucket, buckets.RESTBucket)
+        bucket.move_at = time.time() + 600
+
+        bucket_manager.max_rate_limit = 60
+
+        async with asyncio.timeout(1):
+            with pytest.raises(errors.RateLimitTooLongError):
+                await bucket.acquire()
+        assert bucket_manager.max_rate_limit == 60
+
+    @pytest.mark.asyncio
+    async def test_acquire_global_waits_for_pause(self, bucket_manager):
+        route = routes.Route("GET", "/foo").compile()
+        loop = asyncio.get_running_loop()
+        bucket_manager.throttle(0.2)
+        started = loop.time()
+
+        await bucket_manager.acquire_global(route)
+
+        assert loop.time() - started >= 0.15
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_acquire_global_when_not_paused(self, bucket_manager):
+        await bucket_manager.acquire_global(routes.Route("GET", "/foo").compile())
+
+    @pytest.mark.asyncio
+    async def test_acquire_global_when_pause_too_long(self, bucket_manager):
+        route = routes.Route("GET", "/foo").compile()
+        bucket_manager._max_rate_limit = 1
+        bucket_manager.throttle(60)
+
+        with pytest.raises(errors.RateLimitTooLongError) as exc_info:
+            await bucket_manager.acquire_global(route)
+
+        assert exc_info.value.is_global is True
+        assert exc_info.value.route is route
+        assert bucket_manager._global_ratelimit.queue == []
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_throttle_keeps_a_longer_pause(self, bucket_manager):
+        bucket_manager.throttle(60)
+        bucket_manager.throttle(1)
+        await asyncio.sleep(0)
+
+        assert bucket_manager._global_ratelimit.reset_at == pytest.approx(time.time() + 60, abs=1)
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_throttle_keeps_a_pause_of_equal_length(self, bucket_manager):
+        with mock.patch.object(buckets.time, "time", return_value=1000.0):
+            bucket_manager.throttle(5)
+            pause = bucket_manager._global_ratelimit.throttle_task
+            bucket_manager.throttle(5)
+        await asyncio.sleep(0)
+
+        assert pause is not None
+        assert bucket_manager._global_ratelimit.throttle_task is pause
+        assert not pause.cancelled()
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_throttle_extends_a_shorter_pause(self, bucket_manager):
+        bucket_manager.throttle(1)
+        bucket_manager.throttle(60)
+        await asyncio.sleep(0)
+
+        assert bucket_manager._global_ratelimit.reset_at == pytest.approx(time.time() + 60, abs=1)
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_restart_honours_a_shorter_new_pause(self):
+        route = routes.Route("GET", "/foo").compile()
+        loop = asyncio.get_running_loop()
+        manager = buckets.RESTBucketManager(max_rate_limit=float("inf"))
+        manager.start()
+        manager.throttle(5)
+        await manager.close()
+        manager.start()
+
+        manager.throttle(0.2)
+        started = loop.time()
+        await manager.acquire_global(route)
+
+        assert loop.time() - started >= 0.15
+        await manager.close()
+
+    @pytest.mark.asyncio
+    async def test_restart_does_not_fail_requests_on_the_old_pause(self):
+        route = routes.Route("GET", "/foo").compile()
+        manager = buckets.RESTBucketManager(max_rate_limit=1.0)
+        manager.start()
+        manager.throttle(5)
+        await manager.close()
+        manager.start()
+
+        await manager.acquire_global(route)
+
+        await manager.close()
 
     @pytest.mark.asyncio
     async def test_close(self, bucket_manager):

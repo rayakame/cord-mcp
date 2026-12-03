@@ -47,18 +47,26 @@ def _parse_snowflake_set(raw: str | None) -> frozenset[int] | None:
     return frozenset(items) if items else None
 
 
+def _token_prefix(token: str) -> Literal["bot", "bearer"] | None:
+    lowered = token.lower()
+    if lowered == "bot" or lowered.startswith("bot "):
+        return "bot"
+    if lowered == "bearer" or lowered.startswith("bearer "):
+        return "bearer"
+    return None
+
+
 def normalize_token(raw_token: str, token_type: TokenTypeSetting = "auto") -> tuple[str, TokenTypeSetting]:
     """Normalize a Discord token, stripping whitespace and any leading prefix."""
     token = raw_token.strip()
-    lowered = token.lower()
-    if lowered == "bot" or lowered.startswith("bot "):
-        token = token[3:].strip()
+    prefix = _token_prefix(token)
+    if prefix is not None:
+        token = token[len(prefix) :].strip()
+        if _token_prefix(token) not in (None, prefix):
+            msg = "Discord token has both a 'Bot ' and a 'Bearer ' prefix; keep at most one."
+            raise ValueError(msg)
         if token_type == "auto":
-            token_type = "bot"
-    elif lowered == "bearer" or lowered.startswith("bearer "):
-        token = token[7:].strip()
-        if token_type == "auto":
-            token_type = "bearer"
+            token_type = prefix
 
     if not token:
         msg = (

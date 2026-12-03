@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import types
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -12,70 +10,271 @@ import pytest
 
 from cord_mcp import __version__
 from cord_mcp.cli import _resolve_stats_db_path, _run_check_token, build_parser, main
-from cord_mcp.discord import errors
+from cord_mcp.discord import errors, urls
+from cord_mcp.discord.applications import TokenType
+from cord_mcp.discord.impl import client_properties
 from cord_mcp.store import MessageStore, StoredMessage
+from cord_mcp.token import TokenTypeSetting
 from tests.mcp.conftest import make_bot_user
 
 
-def _check_token_rest_app(client: types.SimpleNamespace) -> type:
-    class FakeRESTApp:
-        async def start(self) -> None:
-            return None
+class _CheckClient:
+    def __init__(
+        self,
+        token_type: TokenType,
+        me: object,
+        guilds: object,
+        seen_data_dirs: list[Path | None] | None = None,
+    ) -> None:
+        self.token_type = token_type
+        self.me = me
+        self.guilds = guilds
+        self.seen_data_dirs = seen_data_dirs
+        self.started = False
+        self.closed = False
+        self.fetch_my_user = AsyncMock(side_effect=self._fetch_my_user)
+        self.fetch_my_guilds = AsyncMock(side_effect=self._fetch_my_guilds)
 
-        async def close(self) -> None:
-            return None
+    async def _fetch_my_user(self) -> object:
+        if self.seen_data_dirs is not None:
+            self.seen_data_dirs.append(client_properties._data_dir)
+        if isinstance(self.me, BaseException):
+            raise self.me
+        return self.me
 
-        def acquire(self, *_args: object, **_kwargs: object) -> object:
-            @contextlib.asynccontextmanager
-            async def _client():  # type: ignore[no-untyped-def]
-                yield client
+    async def _fetch_my_guilds(self) -> object:
+        if isinstance(self.guilds, BaseException):
+            raise self.guilds
+        return self.guilds
 
-            return _client()
+    def start(self) -> None:
+        self.started = True
 
-    return FakeRESTApp
+    async def close(self) -> None:
+        self.closed = True
+
+    async def __aenter__(self) -> _CheckClient:
+        self.start()
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        await self.close()
 
 
-async def test_run_check_token_reports_type_and_identity(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+class _CheckDiscord:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, **forms: tuple[object, object]) -> None:
+        self.forms = forms
+        self.acquired: list[tuple[str, TokenType]] = []
+        self.clients: list[_CheckClient] = []
+        self.seen_data_dirs: list[Path | None] = []
+        discord = self
+
+        class FakeRESTApp:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            def acquire(self, token: str, token_type: TokenType) -> _CheckClient:
+                discord.acquired.append((token, token_type))
+                me, guilds = discord.forms.get(str(token_type).lower(), (_unauthorized(), _unauthorized()))
+                client = _CheckClient(token_type, me, guilds, discord.seen_data_dirs)
+                discord.clients.append(client)
+                return client
+
+        monkeypatch.setattr("cord_mcp.cli.RESTApp", FakeRESTApp)
+        monkeypatch.setattr("cord_mcp.token.RESTApp", FakeRESTApp)
+
+
+@pytest.fixture(autouse=True)
+def _unreachable_discord(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(urls, "REST_API_URL", "http://127.0.0.1:9/api/v10")
+
+
+@pytest.fixture
+async def detection_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Built while CORD_MCP_CLIENT_PROPERTIES_OFFLINE is still set, so nothing is scraped.
+    props = await client_properties.get_client_properties()
+
+    async def _fixed() -> client_properties.ClientProperties:
+        return props
+
+    monkeypatch.setattr(client_properties, "get_client_properties", _fixed)
+    monkeypatch.delenv("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", raising=False)
+
+
+def _unauthorized() -> errors.UnauthorizedError:
+    return errors.UnauthorizedError("https://x", {}, b"", "401: Unauthorized")
+
+
+def _forbidden() -> errors.ForbiddenError:
+    return errors.ForbiddenError("https://x", {}, b"", "Missing Access")
+
+
+def _server_error() -> errors.InternalServerError:
+    return errors.InternalServerError("https://x", 500, {}, b"", "oops")
+
+
+async def test_check_token_for_a_bot_token_sends_the_requests_of_a_plain_bot_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], detection_on: None
 ) -> None:
-    client = types.SimpleNamespace(
-        fetch_my_user=AsyncMock(return_value=make_bot_user()),
-        fetch_my_guilds=AsyncMock(return_value=[]),
-    )
-    monkeypatch.setattr("cord_mcp.cli.RESTApp", _check_token_rest_app(client))
+    discord = _CheckDiscord(monkeypatch, bot=(make_bot_user(), []))
 
-    assert await _run_check_token("token", "bot") == 0
+    assert await _run_check_token("a.b.c", None) == 0
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["token_type"] == "bot"
     assert payload["guild_count"] == 0
+    assert payload["bot_user"] == payload["user"]
+    assert payload["guilds_error"] is None
+    assert discord.acquired == [("a.b.c", TokenType.BOT)]
+    (client,) = discord.clients
+    client.fetch_my_user.assert_awaited_once_with()
+    client.fetch_my_guilds.assert_awaited_once_with()
+    assert client.closed
 
 
-async def test_run_check_token_tolerates_missing_guilds_scope(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+async def test_check_token_switches_to_the_user_form_after_a_bot_401(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], detection_on: None
 ) -> None:
-    client = types.SimpleNamespace(
-        fetch_my_user=AsyncMock(return_value=make_bot_user()),
-        fetch_my_guilds=AsyncMock(side_effect=errors.ForbiddenError("https://x", 403, {}, b"", "nope")),
-    )
-    monkeypatch.setattr("cord_mcp.cli.RESTApp", _check_token_rest_app(client))
+    discord = _CheckDiscord(monkeypatch, user=(make_bot_user(), []))
 
-    assert await _run_check_token("token", "bot") == 0
+    assert await _run_check_token("a.b.c", None) == 0
+
+    assert json.loads(capsys.readouterr().out)["token_type"] == "user"
+    assert discord.acquired == [("a.b.c", TokenType.BOT), ("a.b.c", TokenType.USER), ("a.b.c", TokenType.USER)]
+    bot_client, user_check, user_client = discord.clients
+    bot_client.fetch_my_guilds.assert_not_awaited()
+    user_check.fetch_my_guilds.assert_not_awaited()
+    user_client.fetch_my_guilds.assert_awaited_once_with()
+    assert bot_client.closed
+    assert user_check.closed
+    assert user_client.closed
+
+
+async def test_check_token_tries_a_dotless_token_as_bearer_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], detection_on: None
+) -> None:
+    discord = _CheckDiscord(monkeypatch, bearer=(make_bot_user(), []))
+
+    assert await _run_check_token("opaque", None) == 0
+
+    assert json.loads(capsys.readouterr().out)["token_type"] == "bearer"
+    assert discord.acquired == [("opaque", TokenType.BEARER)]
+
+
+async def test_check_token_fails_for_a_token_rejected_in_both_forms(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], detection_on: None
+) -> None:
+    discord = _CheckDiscord(monkeypatch)
+
+    assert await _run_check_token("a.b.c", None) == 2
+
+    err = capsys.readouterr().err
+    assert "Token check failed: Discord rejected the token as a bot token" in err
+    assert "as a user token" in err
+    assert [token_type for _, token_type in discord.acquired] == [TokenType.BOT, TokenType.USER]
+
+
+async def test_check_token_reports_an_inconclusive_bot_check_without_asking_twice(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], detection_on: None
+) -> None:
+    discord = _CheckDiscord(monkeypatch, bot=(_server_error(), []))
+
+    assert await _run_check_token("a.b.c", None) == 2
+
+    assert "HTTP 500" in capsys.readouterr().err
+    (client,) = discord.clients
+    client.fetch_my_user.assert_awaited_once_with()
+    client.fetch_my_guilds.assert_not_awaited()
+
+
+@pytest.mark.parametrize("token_type", ["bot", "user"])
+@pytest.mark.parametrize("guilds_error", [_unauthorized(), _forbidden()], ids=["401", "403"])
+async def test_check_token_guild_list_refusal_fails_for_bot_and_user_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    token_type: TokenTypeSetting,
+    guilds_error: errors.HikariError,
+) -> None:
+    _CheckDiscord(monkeypatch, **{token_type: (make_bot_user(), guilds_error)})
+
+    assert await _run_check_token("a.b.c", token_type) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Token check failed" in captured.err
+
+
+@pytest.mark.parametrize("guilds_error", [_unauthorized(), _forbidden()], ids=["401", "403"])
+async def test_check_token_bearer_without_guilds_scope_is_not_a_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], guilds_error: errors.HikariError
+) -> None:
+    _CheckDiscord(monkeypatch, bearer=(make_bot_user(), guilds_error))
+
+    assert await _run_check_token("opaque", "bearer") == 0
 
     payload = json.loads(capsys.readouterr().out)
+    assert payload["token_type"] == "bearer"
     assert payload["guilds"] is None
     assert payload["guilds_error"] == "token lacks the 'guilds' scope"
 
 
-async def test_run_check_token_exits_two_on_api_error(
+async def test_check_token_explains_a_rejected_explicit_bearer_token(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    client = types.SimpleNamespace(fetch_my_user=AsyncMock(side_effect=errors.HTTPError("bad")))
-    monkeypatch.setattr("cord_mcp.cli.RESTApp", _check_token_rest_app(client))
+    _CheckDiscord(monkeypatch)
 
-    assert await _run_check_token("token", "bot") == 2
+    assert await _run_check_token("opaque", "bearer") == 2
 
-    assert "Token check failed" in capsys.readouterr().err
+    assert "identify scope" in capsys.readouterr().err
+
+
+async def test_check_token_exits_two_on_api_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _CheckDiscord(monkeypatch, bot=(errors.HTTPError("bad"), []))
+
+    assert await _run_check_token("a.b.c", "bot") == 2
+
+    assert "Token check failed: bad" in capsys.readouterr().err
+
+
+def test_check_token_honours_the_root_db_path(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(client_properties, "_data_dir", None)
+    monkeypatch.setattr("cord_mcp.runtime.engine._client_data_dir", (None, None))
+    monkeypatch.delenv("CORD_MCP_DB_PATH", raising=False)
+    discord = _CheckDiscord(monkeypatch, user=(make_bot_user(), []))
+    db_path = tmp_path / "state" / "messages.db"
+
+    with pytest.raises(SystemExit) as exited:
+        main(["--db-path", str(db_path), "--token", "a.b.c", "--token-type", "user", "check-token"])
+
+    capsys.readouterr()
+    assert exited.value.code == 0
+    assert discord.seen_data_dirs == [tmp_path / "state"]
+
+
+async def test_check_token_keeps_client_state_next_to_the_database(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(client_properties, "_data_dir", None)
+    monkeypatch.setattr("cord_mcp.runtime.engine._client_data_dir", (None, None))
+    monkeypatch.setenv("CORD_MCP_DB_PATH", str(tmp_path / "state" / "messages.db"))
+    discord = _CheckDiscord(monkeypatch, user=(make_bot_user(), []))
+
+    assert await _run_check_token("a.b.c", "user") == 0
+
+    capsys.readouterr()
+    assert discord.seen_data_dirs == [tmp_path / "state"]
+    assert client_properties._data_dir is None
+    assert not (tmp_path / "state" / "messages.db").exists()
 
 
 def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -249,6 +448,9 @@ def test_cli_root_flags_preserved_before_subcommands(monkeypatch: pytest.MonkeyP
 
     assert parser.parse_args(["serve", "--token-type", "user"]).token_type == "user"
     assert parser.parse_args(["--token-type", "user", "serve"]).token_type == "user"
+    assert parser.parse_args(["--token-type", "user", "check-token"]).token_type == "user"
+    assert parser.parse_args(["check-token", "--token-type", "bearer"]).token_type == "bearer"
+    assert parser.parse_args(["check-token", "--db-path", "/tmp/x.db"]).db_path == "/tmp/x.db"
 
     env_db = tmp_path / "from_env.db"
     monkeypatch.setenv("CORD_MCP_DB_PATH", str(env_db))

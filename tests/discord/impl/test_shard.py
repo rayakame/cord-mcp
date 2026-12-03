@@ -24,7 +24,6 @@ import asyncio
 import contextlib
 import datetime
 import itertools
-import json
 import platform
 import re
 from compression import zstd
@@ -33,17 +32,20 @@ from unittest import mock
 import aiohttp
 import pytest
 
-from cord_mcp.discord import _about, applications, errors, intents, presences, urls
+from cord_mcp.discord import _about, applications, capabilities, errors, intents, presences, urls
 from cord_mcp.discord.api import shard as shard_api
 from cord_mcp.discord.impl import config, rate_limits, shard
 from cord_mcp.discord.internal import aio, net, time, ux
 from tests.discord import hikari_test_helpers
 
 
-def test_log_filterer():
+@pytest.mark.parametrize(
+    "auth_token", [b'"auth_token":"SECRET"', b'"auth_token": "SECRET"', b'"auth_token" :\n"SECRET"']
+)
+def test_log_filterer(auth_token):
     filterer = shard._log_filterer(b"TOKEN")
 
-    returned = filterer(b'this log contains the TOKEN and {"auth_token":"SECRET"}')
+    returned = filterer(b"this log contains the TOKEN and {" + auth_token + b"}")
     assert returned.count(b"**REDACTED TOKEN**") == 2
     assert b"SECRET" not in returned
 
@@ -303,7 +305,8 @@ class TestGatewayTransport:
             await transport_impl._receive_and_check()
 
     @pytest.mark.asyncio
-    async def test_connect(self, http_settings, proxy_settings):
+    @pytest.mark.parametrize("headers", [None, {"User-Agent": "Mozilla/5.0", "Origin": "https://discord.com"}])
+    async def test_connect(self, http_settings, proxy_settings, headers):
         logger = mock.Mock()
         log_filterer = mock.Mock()
         client_session = mock.Mock()
@@ -326,6 +329,7 @@ class TestGatewayTransport:
                 log_filterer=log_filterer,
                 loads=loads,
                 dumps=dumps,
+                **({} if headers is None else {"headers": headers}),
             )
 
         assert isinstance(ws, shard._GatewayTransport)
@@ -355,6 +359,7 @@ class TestGatewayTransport:
             proxy=proxy_settings.url,
             proxy_headers=proxy_settings.headers,
             url="testing.com",
+            headers=headers,
             decode_text=False,
             autoclose=False,
         )
@@ -380,6 +385,32 @@ class TestGatewayTransport:
                 logger=logger,
                 url="https://some.url",
                 log_filterer=log_filterer,
+                loads=object(),
+                dumps=object(),
+            )
+
+        exit_stack.aclose.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_connect_when_cancelled_while_connecting(self, http_settings, proxy_settings):
+        client_session = mock.Mock()
+        exit_stack = mock.AsyncMock(
+            enter_async_context=mock.AsyncMock(side_effect=[client_session, asyncio.CancelledError])
+        )
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(net, "create_tcp_connector"))
+        stack.enter_context(mock.patch.object(net, "create_client_session"))
+        stack.enter_context(mock.patch.object(contextlib, "AsyncExitStack", return_value=exit_stack))
+        stack.enter_context(pytest.raises(asyncio.CancelledError))
+
+        with stack:
+            await shard._GatewayTransport.connect(
+                http_settings=http_settings,
+                proxy_settings=proxy_settings,
+                logger=mock.Mock(),
+                url="https://some.url",
+                log_filterer=mock.Mock(),
                 loads=object(),
                 dumps=object(),
             )
@@ -570,11 +601,11 @@ class TestGatewayShardImplAsync:
         with pytest.raises(errors.ComponentStateConflictError):
             await client.close()
 
-    async def test_close_when_closing_event_set(self, client):
+    async def test_close_when_closing(self, client):
         client._keep_alive_task = mock.Mock(cancel=mock.AsyncMock())
         client._non_priority_rate_limit = mock.Mock()
         client._total_rate_limit = mock.Mock()
-        client._is_closing = True
+        client._closing = asyncio.get_running_loop().create_future()
 
         with mock.patch.object(shard.GatewayShardImpl, "join") as join:
             await client.close()
@@ -584,36 +615,49 @@ class TestGatewayShardImplAsync:
         client._non_priority_rate_limit.close.assert_not_called()
         client._total_rate_limit.close.assert_not_called()
 
-    async def test_close_when_closing_event_not_set(self, client):
-        cancel_async_mock = mock.Mock()
+    @pytest.mark.parametrize("swallows_cancellation", [True, False])
+    @hikari_test_helpers.timeout()
+    async def test_close_when_not_closing(self, client, swallows_cancellation):
+        closing_states = []
 
-        class TaskMock:
-            def __init__(self):
-                self._awaited_count = 0
+        async def keep_alive():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                closing_states.append(client._closing is not None)
+                if not swallows_cancellation:
+                    raise
 
-            def __await__(self):
-                self._awaited_count += 1
-                raise asyncio.CancelledError
-
-            @property
-            def cancel(self):
-                return cancel_async_mock
-
-            def assert_awaited_once(self):
-                assert self._awaited_count == 1
-
-        client._keep_alive_task = keep_alive_task = TaskMock()
+        client._keep_alive_task = keep_alive_task = asyncio.create_task(keep_alive())
         client._non_priority_rate_limit = mock.Mock()
         client._total_rate_limit = mock.Mock()
+        await asyncio.sleep(0)
 
         with mock.patch.object(shard.GatewayShardImpl, "join") as join:
             await client.close()
 
         join.assert_not_called()
-        cancel_async_mock.assert_called_once_with()
-        keep_alive_task.assert_awaited_once()
+        assert keep_alive_task.done()
+        assert closing_states == [True]
+        assert client._keep_alive_task is None
+        assert client._handshake_event is None
+        assert client._closing is None
         client._non_priority_rate_limit.close.assert_not_called()
         client._total_rate_limit.close.assert_not_called()
+
+    @hikari_test_helpers.timeout()
+    async def test_close_when_keep_alive_already_failed(self, client):
+        async def keep_alive():
+            raise errors.GatewayServerClosedConnectionError("auth failed", 4004, False)
+
+        client._keep_alive_task = asyncio.create_task(keep_alive())
+        await asyncio.sleep(0)
+
+        with pytest.raises(errors.GatewayServerClosedConnectionError):
+            await client.close()
+
+        assert client._keep_alive_task is None
+        assert client._closing is None
 
     async def test_join_when_not_alive(self, client):
         client._keep_alive_task = None
@@ -621,13 +665,60 @@ class TestGatewayShardImplAsync:
         with pytest.raises(errors.ComponentStateConflictError):
             await client.join()
 
+    @hikari_test_helpers.timeout()
     async def test_join(self, client):
-        client._keep_alive_task = object()
+        release = asyncio.Event()
+        client._keep_alive_task = keep_alive_task = asyncio.create_task(release.wait())
 
-        with mock.patch.object(asyncio, "shield", new=mock.AsyncMock()) as shield:
+        join = asyncio.create_task(client.join())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not join.done()
+
+        release.set()
+        await join
+        assert keep_alive_task.done()
+
+    @hikari_test_helpers.timeout()
+    async def test_join_when_keep_alive_failed(self, client):
+        async def keep_alive():
+            raise errors.GatewayServerClosedConnectionError("auth failed", 4004, False)
+
+        client._keep_alive_task = asyncio.create_task(keep_alive())
+
+        with pytest.raises(errors.GatewayServerClosedConnectionError):
             await client.join()
 
-        shield.assert_awaited_once_with(client._keep_alive_task)
+    @hikari_test_helpers.timeout()
+    async def test_join_when_keep_alive_cancelled_before_it_ran(self, client):
+        client._keep_alive_task = keep_alive_task = asyncio.create_task(asyncio.Event().wait())
+        keep_alive_task.cancel()
+
+        await client.join()
+
+        assert keep_alive_task.cancelled()
+
+    @hikari_test_helpers.timeout()
+    async def test_join_from_a_listener_the_closing_keep_alive_waits_for(self, client):
+        client._keep_alive_task = keep_alive_task = asyncio.create_task(asyncio.Event().wait())
+        joined = []
+
+        async def listener():
+            await client.join()
+            joined.append(keep_alive_task.done())
+
+        listeners = []
+
+        def dispatch():
+            listeners.append(asyncio.create_task(listener()))
+            return asyncio.gather(*listeners)
+
+        try:
+            await aio.wait_for_listeners(dispatch, owner=client)
+        finally:
+            keep_alive_task.cancel()
+
+        assert joined == [False]
 
     async def test__send_json(self, client):
         client._total_rate_limit = mock.AsyncMock()
@@ -967,64 +1058,148 @@ class TestGatewayShardImplAsync:
         with pytest.raises(errors.ComponentStateConflictError):
             await client.start()
 
-    async def test_start_when_shard_closed_before_starting(self, client):
-        client._keep_alive_task = None
+    @pytest.mark.parametrize("keep_alive_returns", [True, False])
+    @hikari_test_helpers.timeout()
+    async def test_start_when_shard_closed_before_starting(self, client, keep_alive_returns):
         client._shard_id = 20
-        handshake_event = mock.Mock(is_set=mock.Mock(return_value=False))
 
-        stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.object(aio, "first_completed"))
-        stack.enter_context(mock.patch.object(asyncio, "shield"))
-        stack.enter_context(mock.patch.object(asyncio, "create_task"))
-        stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=mock.Mock()))
-        stack.enter_context(mock.patch.object(asyncio, "Event", return_value=handshake_event))
-        stack.enter_context(pytest.raises(RuntimeError, match="shard 20 was closed before it could start successfully"))
+        async def keep_alive(_self):
+            if not keep_alive_returns:
+                raise asyncio.CancelledError
 
-        with stack:
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=keep_alive),
+            pytest.raises(RuntimeError, match="shard 20 was closed before it could start successfully"),
+        ):
             await client.start()
 
         assert client._keep_alive_task is None
         assert client._handshake_event is None
-        assert client._is_closing is False
+        assert client._closing is None
 
-    async def test_start_cancellation_cleans_up_keep_alive(self, client, monkeypatch):
-        client._keep_alive_task = None
-        handshake_event = mock.Mock(is_set=mock.Mock(return_value=False))
-        future = asyncio.get_running_loop().create_future()
-        first_completed = mock.AsyncMock(side_effect=asyncio.CancelledError)
+    @hikari_test_helpers.timeout()
+    async def test_start_when_keep_alive_fails_before_the_handshake(self, client):
+        async def keep_alive(_self):
+            raise errors.GatewayServerClosedConnectionError("auth failed", 4004, False)
 
-        monkeypatch.setattr(asyncio, "Event", mock.Mock(return_value=handshake_event))
-        monkeypatch.setattr(asyncio, "create_task", mock.Mock(side_effect=lambda coro, name: (coro.close(), future)[1]))
-        monkeypatch.setattr(aio, "first_completed", first_completed)
-
-        with pytest.raises(asyncio.CancelledError):
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=keep_alive),
+            pytest.raises(errors.GatewayServerClosedConnectionError),
+        ):
             await client.start()
 
-        assert future.cancelled()
         assert client._keep_alive_task is None
         assert client._handshake_event is None
 
+    @hikari_test_helpers.timeout()
+    async def test_start_cancellation_cleans_up_keep_alive(self, client):
+        keep_alive_tasks = []
+
+        async def keep_alive(_self):
+            keep_alive_tasks.append(asyncio.current_task())
+            await asyncio.Event().wait()
+
+        with mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=keep_alive):
+            start = asyncio.create_task(client.start())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            start.cancel()
+            await asyncio.wait((start,))
+
+        assert start.cancelled()
+        assert keep_alive_tasks[0].cancelled()
+        assert client._keep_alive_task is None
+        assert client._handshake_event is None
+        assert client._closing is None
+
+    @hikari_test_helpers.timeout()
+    async def test_start_cancelled_while_close_runs_leaves_the_teardown_to_close(self, client):
+        release = asyncio.Event()
+
+        async def keep_alive(_self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+
+        with mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=keep_alive):
+            start = asyncio.create_task(client.start())
+            await asyncio.sleep(0)
+            closing = asyncio.create_task(client.close())
+            await asyncio.sleep(0)
+            start.cancel()
+            await asyncio.wait((start,))
+
+            assert start.cancelled()
+            assert not closing.done()
+            release.set()
+            await closing
+
+        assert not client.is_alive
+
+    @hikari_test_helpers.timeout()
+    async def test_start_cancelled_while_keep_alive_cleans_up_closes_for_good(self, client):
+        client._logger = mock.Mock()
+        client._event_manager.dispatch = mock.AsyncMock()
+        ws = mock.AsyncMock()
+        cancelling = asyncio.Event()
+        release = asyncio.Event()
+
+        async def lifetime():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+                raise
+
+        async def connect(_self):
+            client._ws = ws
+            task = asyncio.create_task(lifetime())
+            await asyncio.sleep(0)
+            return (task,)
+
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_connect", new=connect),
+            mock.patch.object(time, "time", side_effect=itertools.count(step=100)),
+        ):
+            start = asyncio.create_task(client.start())
+            try:
+                await cancelling.wait()
+                start.cancel()
+                for _ in range(5):
+                    await asyncio.sleep(0)
+            finally:
+                release.set()
+            await asyncio.wait((start,))
+
+        assert start.cancelled()
+        ws.send_close.assert_awaited_once_with(
+            code=errors.ShardCloseCode.GOING_AWAY, message=b"shard disconnecting permanently"
+        )
+        assert not client.is_alive
+
+    @hikari_test_helpers.timeout()
     async def test_start(self, client):
-        client._keep_alive_task = None
         client._shard_id = 20
-        handshake_event = mock.Mock(is_set=mock.Mock(return_value=True))
-        keep_alive_task = mock.Mock()
+        keep_alive_tasks = []
 
-        stack = contextlib.ExitStack()
-        first_completed = stack.enter_context(mock.patch.object(aio, "first_completed"))
-        shield = stack.enter_context(mock.patch.object(asyncio, "shield"))
-        create_task = stack.enter_context(mock.patch.object(asyncio, "create_task", return_value=keep_alive_task))
-        keep_alive = stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=mock.Mock()))
-        stack.enter_context(mock.patch.object(asyncio, "Event", return_value=handshake_event))
+        async def keep_alive(_self):
+            keep_alive_tasks.append(asyncio.current_task())
+            assert client._handshake_event is not None
+            client._handshake_event.set()
+            await asyncio.Event().wait()
 
-        with stack:
+        with mock.patch.object(shard.GatewayShardImpl, "_keep_alive", new=keep_alive):
             await client.start()
 
-        assert client._keep_alive_task is keep_alive_task
-
-        create_task.assert_called_once_with(keep_alive.return_value, name="keep alive (shard 20)")
-        shield.assert_called_once_with(create_task.return_value)
-        first_completed.assert_awaited_once_with(handshake_event.wait.return_value, shield.return_value)
+        [keep_alive_task] = keep_alive_tasks
+        try:
+            assert client._keep_alive_task is keep_alive_task
+            assert keep_alive_task.get_name() == "keep alive (shard 20)"
+            assert not keep_alive_task.done()
+        finally:
+            keep_alive_task.cancel()
 
     async def test__store_auth_token(self, client):
         callback = mock.Mock()
@@ -1037,33 +1212,23 @@ class TestGatewayShardImplAsync:
         assert client._token == "new-token"
         callback.assert_called_once_with("new-token")
 
-    async def test_add_guild_subscription_ignores_bots(self, client, monkeypatch):
-        schedule = mock.Mock()
-        monkeypatch.setattr(shard.GatewayShardImpl, "_schedule_guild_subscriptions", schedule)
-        client._token_type = applications.TokenType.BOT
+    async def test__store_auth_token_when_callback_raises(self, client, caplog):
+        client._token_refresh_callback = mock.Mock(side_effect=RuntimeError("cannot use new-token"))
 
-        client.add_guild_subscription("123")
+        with caplog.at_level("DEBUG", logger=client._logger.name):
+            client._store_auth_token({"auth_token": "new-token"})
 
-        assert client._guild_ids == ()
-        schedule.assert_not_called()
-
-    async def test_add_guild_subscription_appends_and_schedules(self, client, monkeypatch):
-        client._keep_alive_task = mock.Mock()
-        schedule = mock.Mock()
-        monkeypatch.setattr(shard.GatewayShardImpl, "_schedule_guild_subscriptions", schedule)
-        client._token_type = applications.TokenType.USER
-
-        client.add_guild_subscription("123")
-        client.add_guild_subscription("123")
-
-        assert client._guild_ids == ("123",)
-        schedule.assert_called_once_with()
+        assert client._token == "new-token"
+        assert "RuntimeError" in caplog.text
+        assert "new-token" not in caplog.text
 
     async def test__build_identify_payload_for_bot(self, client):
-        payload = await client._build_identify_payload()
+        client._capabilities = capabilities.GatewayCapabilities.CHANNEL_OBFUSCATION
+        payload = client._build_identify_payload(None)
 
         assert payload["token"] == "lol"
         assert payload["intents"] is client._intents
+        assert payload["capabilities"] is capabilities.GatewayCapabilities.CHANNEL_OBFUSCATION
         assert payload["shard"] == [0, 1]
         assert payload["properties"] == {
             "os": f"{platform.system()} {platform.architecture()[0]}",
@@ -1072,15 +1237,15 @@ class TestGatewayShardImplAsync:
         }
         assert "client_state" not in payload
 
-    async def test__build_identify_payload_for_user(self, client, monkeypatch):
+    async def test__build_identify_payload_for_user(self, client):
         properties = mock.Mock(gateway_properties={"browser": "Chrome"})
-        get_properties = mock.AsyncMock(return_value=properties)
-        monkeypatch.setattr(shard.client_properties_impl, "get_client_properties", get_properties)
         client._token_type = applications.TokenType.USER
+        client._capabilities = capabilities.GatewayCapabilities.AUTH_TOKEN_REFRESH
 
-        payload = await client._build_identify_payload()
+        payload = client._build_identify_payload(properties)
 
         assert payload["token"] == "lol"
+        assert payload["capabilities"] is capabilities.GatewayCapabilities.AUTH_TOKEN_REFRESH
         assert payload["properties"] == {"browser": "Chrome"}
         assert payload["client_state"] == {"guild_versions": {}, "api_code_version": 0}
         assert payload["presence"]["activities"] == []
@@ -1088,47 +1253,6 @@ class TestGatewayShardImplAsync:
         assert "intents" not in payload
         assert "shard" not in payload
         assert "large_threshold" not in payload
-        get_properties.assert_awaited_once_with()
-
-    async def test__subscribe_guilds(self, client, monkeypatch):
-        client._keep_alive_task = mock.Mock()
-        guild_ids = [str(index) for index in range(200)]
-        send_json = mock.AsyncMock()
-        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
-
-        with mock.patch.object(asyncio, "sleep", new=mock.AsyncMock()) as sleep:
-            await client._subscribe_guilds(guild_ids)
-
-        assert send_json.await_count >= 4
-        payloads = [call.args[0] for call in send_json.await_args_list]
-        assert sum(len(payload["d"]["subscriptions"]) for payload in payloads) == 200
-        assert all(len(json.dumps(payload, separators=(",", ":"))) <= 4_100 for payload in payloads)
-        first_payload = payloads[0]
-        assert first_payload["op"] == 37
-        assert first_payload["d"]["subscriptions"]["0"] == {
-            "typing": True,
-            "threads": True,
-            "activities": True,
-            "member_updates": True,
-            "thread_member_lists": [],
-            "members": [],
-            "channels": {},
-        }
-        assert sleep.await_count == len(payloads) - 1
-
-    async def test__subscribe_guilds_when_send_fails(self, client, monkeypatch, caplog):
-        client._keep_alive_task = mock.Mock()
-        send_json = mock.AsyncMock(side_effect=RuntimeError("closed"))
-        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
-        sleep = mock.AsyncMock()
-        monkeypatch.setattr(asyncio, "sleep", sleep)
-
-        with caplog.at_level("DEBUG", logger=client._logger.name):
-            await client._subscribe_guilds([str(index) for index in range(200)])
-
-        assert send_json.await_count == 2
-        sleep.assert_awaited_once_with(1.0)
-        assert "failed to send guild subscriptions: closed" in caplog.text
 
     async def test_update_presence(self, client):
         with mock.patch.object(shard.GatewayShardImpl, "_serialize_and_store_presence_payload") as presence:
@@ -1151,6 +1275,106 @@ class TestGatewayShardImplAsync:
                     await client.update_presence(status=presences.Status.IDLE)
 
         send_json.assert_awaited_once_with({"op": 3, "d": presence.return_value})
+
+    async def test_update_presence_for_user_uses_activities(self, client):
+        client._token_type = applications.TokenType.USER
+        client._status = presences.Status.IDLE
+        activity = presences.Activity(name="testing", type=presences.ActivityType.CUSTOM)
+
+        with mock.patch.object(shard.GatewayShardImpl, "_check_if_connected"):
+            with mock.patch.object(shard.GatewayShardImpl, "_send_json") as send_json:
+                await client.update_presence(activity=activity, afk=True)
+
+        send_json.assert_awaited_once_with(
+            {
+                "op": 3,
+                "d": {
+                    "since": None,
+                    "afk": True,
+                    "status": "idle",
+                    "activities": [{"name": "Custom Status", "state": "testing", "type": 4, "url": None}],
+                },
+            }
+        )
+
+    @pytest.mark.parametrize(
+        ("user_settings", "expected_status"),
+        [
+            (None, "invisible"),
+            ({"status": "dnd"}, "dnd"),
+            ({"status": "invisible"}, "invisible"),
+            ({"status": "online"}, "online"),
+            ({"status": "unknown"}, "invisible"),
+        ],
+    )
+    async def test_update_presence_for_user_never_sends_unknown_status(self, client, user_settings, expected_status):
+        client._token_type = applications.TokenType.USER
+        client._status = presences.Status.UNKNOWN
+        client._handshake_event = mock.Mock()
+        extra = {} if user_settings is None else {"user_settings": user_settings}
+        await self._poll_dispatch(client, "READY", self._ready_payload([], **extra))
+
+        with mock.patch.object(shard.GatewayShardImpl, "_check_if_connected"):
+            with mock.patch.object(shard.GatewayShardImpl, "_send_json") as send_json:
+                await client.update_presence(activity=None)
+
+        send_json.assert_awaited_once_with(
+            {"op": 3, "d": {"since": None, "afk": False, "status": expected_status, "activities": []}}
+        )
+        assert client._status is presences.Status.UNKNOWN
+
+    async def test_update_presence_for_user_follows_user_settings_updates(self, client):
+        client._token_type = applications.TokenType.USER
+        client._status = presences.Status.UNKNOWN
+        client._handshake_event = mock.Mock()
+        await self._poll_dispatch(client, "READY", self._ready_payload([], user_settings={"status": "online"}))
+        await self._poll_dispatch(client, "USER_SETTINGS_UPDATE", {"status": "idle"})
+        await self._poll_dispatch(client, "USER_SETTINGS_UPDATE", {"theme": "dark"})
+
+        with mock.patch.object(shard.GatewayShardImpl, "_check_if_connected"):
+            with mock.patch.object(shard.GatewayShardImpl, "_send_json") as send_json:
+                await client.update_presence()
+
+        assert send_json.await_args.args[0]["d"]["status"] == "idle"
+
+    async def test_update_presence_for_user_with_explicit_status(self, client):
+        client._token_type = applications.TokenType.USER
+        client._status = presences.Status.UNKNOWN
+
+        with mock.patch.object(shard.GatewayShardImpl, "_check_if_connected"):
+            with mock.patch.object(shard.GatewayShardImpl, "_send_json") as send_json:
+                await client.update_presence(status=presences.Status.DO_NOT_DISTURB)
+
+        assert send_json.await_args.args[0]["d"]["status"] == "dnd"
+        assert client._status is presences.Status.DO_NOT_DISTURB
+
+    async def test_update_presence_for_bot_keeps_game_shape(self, client):
+        client._status = presences.Status.ONLINE
+
+        with mock.patch.object(shard.GatewayShardImpl, "_check_if_connected"):
+            with mock.patch.object(shard.GatewayShardImpl, "_send_json") as send_json:
+                await client.update_presence(activity=presences.Activity(name="game"))
+
+        send_json.assert_awaited_once_with(
+            {
+                "op": 3,
+                "d": {
+                    "since": None,
+                    "afk": False,
+                    "game": {"name": "game", "state": None, "type": 0, "url": None},
+                    "status": "online",
+                },
+            }
+        )
+
+    async def test__build_identify_payload_for_user_keeps_unknown_status(self, client):
+        properties = mock.Mock(gateway_properties={"browser": "Chrome"})
+        client._token_type = applications.TokenType.USER
+        client._status = presences.Status.UNKNOWN
+
+        payload = client._build_identify_payload(properties)
+
+        assert payload["presence"] == {"since": None, "afk": False, "status": "unknown", "activities": []}
 
     async def test_update_voice_state(self, client):
         with mock.patch.object(shard.GatewayShardImpl, "_check_if_connected") as check_if_alive:
@@ -1219,25 +1443,21 @@ class TestGatewayShardImplAsync:
         client._total_rate_limit = mock.Mock()
         client._non_priority_rate_limit = mock.Mock()
         client._logger = mock.Mock()
-        client._handshake_event = mock.Mock()
+        client._handshake_event = asyncio.Event()
         client._seq = None
         client._large_threshold = "your mom"
         client._intents = 9
         client._capabilities = 32768
 
-        heartbeat_task = object()
-        poll_events_task = object()
-        shielded_heartbeat_task = object()
-        shielded_poll_events_task = object()
+        loop = asyncio.get_running_loop()
+        heartbeat_task = loop.create_future()
+        poll_events_task = loop.create_future()
 
         stack = contextlib.ExitStack()
         create_task = stack.enter_context(
             mock.patch.object(asyncio, "create_task", side_effect=[heartbeat_task, poll_events_task])
         )
-        shield = stack.enter_context(
-            mock.patch.object(asyncio, "shield", side_effect=[shielded_heartbeat_task, shielded_poll_events_task])
-        )
-        first_completed = stack.enter_context(mock.patch.object(aio, "first_completed"))
+        wait = stack.enter_context(mock.patch.object(asyncio, "wait"))
         log_filterer = stack.enter_context(mock.patch.object(shard, "_log_filterer"))
         serialize_and_store_presence_payload = stack.enter_context(
             mock.patch.object(shard.GatewayShardImpl, "_serialize_and_store_presence_payload")
@@ -1247,6 +1467,9 @@ class TestGatewayShardImplAsync:
         poll_events = stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_poll_events", new=mock.Mock()))
         gateway_transport_connect = stack.enter_context(
             mock.patch.object(shard._GatewayTransport, "connect", return_value=ws)
+        )
+        get_client_properties = stack.enter_context(
+            mock.patch.object(shard.client_properties_impl, "get_client_properties")
         )
         stack.enter_context(mock.patch.object(urls, "VERSION", new=400))
         stack.enter_context(mock.patch.object(time, "time", return_value=123456))
@@ -1267,7 +1490,9 @@ class TestGatewayShardImplAsync:
             loads=client._loads,
             dumps=client._dumps,
             url="wss://somewhere.com?somewhere=true&v=400&encoding=json&compress=zstd-stream",
+            headers=None,
         )
+        get_client_properties.assert_not_called()
 
         assert create_task.call_count == 2
         create_task.assert_has_calls(
@@ -1298,11 +1523,7 @@ class TestGatewayShardImplAsync:
             internal=True,
         )
 
-        assert shield.call_count == 2
-        shield.assert_has_calls([mock.call(heartbeat_task), mock.call(poll_events_task)])
-        first_completed.assert_called_once_with(
-            client._handshake_event.wait.return_value, shielded_heartbeat_task, shielded_poll_events_task
-        )
+        wait.assert_awaited_once_with((mock.ANY, heartbeat_task, poll_events_task), return_when=asyncio.FIRST_COMPLETED)
 
     async def test__connect_when_reconnecting(self, client, http_settings, proxy_settings):
         ws = mock.AsyncMock()
@@ -1314,23 +1535,19 @@ class TestGatewayShardImplAsync:
         client._total_rate_limit = mock.Mock()
         client._non_priority_rate_limit = mock.Mock()
         client._logger = mock.Mock()
-        client._handshake_event = mock.Mock()
+        client._handshake_event = asyncio.Event()
         client._seq = 1234
         client._session_id = "some session id"
 
-        heartbeat_task = object()
-        poll_events_task = object()
-        shielded_heartbeat_task = object()
-        shielded_poll_events_task = object()
+        loop = asyncio.get_running_loop()
+        heartbeat_task = loop.create_future()
+        poll_events_task = loop.create_future()
 
         stack = contextlib.ExitStack()
         create_task = stack.enter_context(
             mock.patch.object(asyncio, "create_task", side_effect=[heartbeat_task, poll_events_task])
         )
-        shield = stack.enter_context(
-            mock.patch.object(asyncio, "shield", side_effect=[shielded_heartbeat_task, shielded_poll_events_task])
-        )
-        first_completed = stack.enter_context(mock.patch.object(aio, "first_completed"))
+        wait = stack.enter_context(mock.patch.object(asyncio, "wait"))
         log_filterer = stack.enter_context(mock.patch.object(shard, "_log_filterer"))
         send_json = stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_send_json"))
         heartbeat = stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_heartbeat", new=mock.Mock()))
@@ -1353,6 +1570,7 @@ class TestGatewayShardImplAsync:
             loads=client._loads,
             dumps=client._dumps,
             url="wss://notsomewhere.com?somewhere=true&v=400&encoding=json&compress=zstd-stream",
+            headers=None,
         )
 
         assert create_task.call_count == 2
@@ -1372,16 +1590,13 @@ class TestGatewayShardImplAsync:
             {"op": 6, "d": {"token": "sometoken", "seq": 1234, "session_id": "some session id"}}, internal=True
         )
 
-        assert shield.call_count == 2
-        shield.assert_has_calls([mock.call(heartbeat_task), mock.call(poll_events_task)])
-        first_completed.assert_called_once_with(
-            client._handshake_event.wait.return_value, shielded_heartbeat_task, shielded_poll_events_task
-        )
+        wait.assert_awaited_once_with((mock.ANY, heartbeat_task, poll_events_task), return_when=asyncio.FIRST_COMPLETED)
 
     async def test__connect_when_payload_queued_after_disconnect_cleanup(self, client):
         ws = mock.AsyncMock()
         ws.receive_json.return_value = {"op": 10, "d": {"heartbeat_interval": 10}}
-        client._handshake_event = mock.Mock()
+        client._handshake_event = asyncio.Event()
+        client._handshake_event.set()
         client._seq = 1234
         client._session_id = "some session id"
         client._total_rate_limit.move_window(time.time())
@@ -1392,9 +1607,10 @@ class TestGatewayShardImplAsync:
         await asyncio.sleep(0)
 
         stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.object(asyncio, "create_task", side_effect=[object(), object()]))
-        stack.enter_context(mock.patch.object(asyncio, "shield"))
-        stack.enter_context(mock.patch.object(aio, "first_completed"))
+        loop = asyncio.get_running_loop()
+        stack.enter_context(
+            mock.patch.object(asyncio, "create_task", side_effect=[loop.create_future(), loop.create_future()])
+        )
         stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_heartbeat", new=mock.Mock()))
         stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_poll_events", new=mock.Mock()))
         stack.enter_context(mock.patch.object(shard._GatewayTransport, "connect", return_value=ws))
@@ -1430,6 +1646,155 @@ class TestGatewayShardImplAsync:
             code=1002, message=b"Expected HELLO op"
         )
 
+    async def _connect_with_lifetime_tasks(self, client, *, poll_events):
+        ws = mock.AsyncMock()
+        ws.receive_json.return_value = {"op": 10, "d": {"heartbeat_interval": 10_000}}
+        client._handshake_event = asyncio.Event()
+        client._seq = 1234
+        client._session_id = "some session id"
+        tasks = []
+        started = asyncio.Event()
+
+        def track():
+            tasks.append(asyncio.current_task())
+            if len(tasks) == 2:
+                started.set()
+
+        async def heartbeat(_self, _interval):
+            track()
+            await asyncio.Event().wait()
+
+        async def poll(_self):
+            track()
+            await poll_events()
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(shard._GatewayTransport, "connect", return_value=ws))
+        stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_heartbeat", new=heartbeat))
+        stack.enter_context(mock.patch.object(shard.GatewayShardImpl, "_poll_events", new=poll))
+        return stack, tasks, started
+
+    @hikari_test_helpers.timeout()
+    async def test__connect_cancels_lifetime_tasks_when_connection_closes_before_handshake(self, client):
+        async def poll_events():
+            await asyncio.sleep(0)
+            raise errors.GatewayServerClosedConnectionError("closed", 4000, True)
+
+        stack, tasks, _ = await self._connect_with_lifetime_tasks(client, poll_events=poll_events)
+
+        with stack:
+            with pytest.raises(errors.GatewayServerClosedConnectionError):
+                await client._connect()
+
+        assert len(tasks) == 2
+        assert all(task.done() for task in tasks)
+        assert tasks[0].cancelled()
+
+    @hikari_test_helpers.timeout()
+    async def test__connect_cancels_lifetime_tasks_when_cancelled(self, client):
+        async def poll_events():
+            await asyncio.Event().wait()
+
+        stack, tasks, started = await self._connect_with_lifetime_tasks(client, poll_events=poll_events)
+
+        with stack:
+            connect = asyncio.create_task(client._connect())
+            await started.wait()
+            connect.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await connect
+
+        assert all(task.cancelled() for task in tasks)
+
+    @hikari_test_helpers.timeout()
+    async def test__keep_alive_runs_guild_subscriptions_with_the_connection(self, client):
+        self._prepare_keep_alive(client)
+        client._token_type = applications.TokenType.USER
+        lifetime_task = asyncio.get_running_loop().create_future()
+        workers = asyncio.Queue()
+
+        async def subscribe_guilds(_self):
+            workers.put_nowait(asyncio.current_task())
+            await asyncio.Event().wait()
+
+        def connect():
+            client._ws = mock.AsyncMock()
+            return (lifetime_task,)
+
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_connect", side_effect=connect),
+            mock.patch.object(shard.GatewayShardImpl, "_subscribe_guilds", new=subscribe_guilds),
+        ):
+            keep_alive = asyncio.create_task(client._keep_alive())
+            worker = await workers.get()
+
+            assert not worker.done()
+            keep_alive.cancel()
+            await keep_alive
+
+        assert workers.empty()
+        assert worker.cancelled()
+        assert lifetime_task.cancelled()
+
+    @hikari_test_helpers.timeout()
+    async def test__keep_alive_restarts_guild_subscriptions_per_connection(self, client):
+        self._prepare_keep_alive(client)
+        client._token_type = applications.TokenType.USER
+        workers = asyncio.Queue()
+        lifetime_tasks = []
+
+        async def subscribe_guilds(_self):
+            workers.put_nowait(asyncio.current_task())
+            await asyncio.Event().wait()
+
+        def connect():
+            client._ws = mock.AsyncMock()
+            lifetime_tasks.append(asyncio.get_running_loop().create_future())
+            return (lifetime_tasks[-1],)
+
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_connect", side_effect=connect),
+            mock.patch.object(shard.GatewayShardImpl, "_subscribe_guilds", new=subscribe_guilds),
+            mock.patch.object(time, "time", side_effect=itertools.count(step=100)),
+        ):
+            keep_alive = asyncio.create_task(client._keep_alive())
+            first = await workers.get()
+
+            lifetime_tasks[0].set_result(None)
+            second = await workers.get()
+
+            assert first.cancelled()
+            assert not second.done()
+            keep_alive.cancel()
+            await keep_alive
+
+        assert second.cancelled()
+
+    @pytest.mark.parametrize(
+        ("token_type", "is_closing"),
+        [(applications.TokenType.BOT, False), (applications.TokenType.USER, True)],
+    )
+    @hikari_test_helpers.timeout()
+    async def test__keep_alive_does_not_run_guild_subscriptions(self, client, token_type, is_closing):
+        self._prepare_keep_alive(client)
+        client._token_type = token_type
+        subscribe_guilds = mock.Mock()
+
+        def connect():
+            client._ws = mock.AsyncMock()
+            client._closing = asyncio.get_running_loop().create_future() if is_closing else None
+            return ()
+
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_connect", side_effect=connect),
+            mock.patch.object(shard.GatewayShardImpl, "_subscribe_guilds", new=subscribe_guilds),
+            mock.patch.object(aio, "first_completed", side_effect=asyncio.CancelledError),
+        ):
+            await client._keep_alive()
+
+        subscribe_guilds.assert_not_called()
+
     def _prepare_keep_alive(self, client):
         client._logger = mock.Mock()
         client._handshake_event = mock.Mock(is_set=mock.Mock(return_value=True))
@@ -1441,6 +1806,91 @@ class TestGatewayShardImplAsync:
         for rate_limit in (client._total_rate_limit, client._non_priority_rate_limit):
             assert rate_limit.close.call_count == times
             assert all(isinstance(call.args[0], shard._DisconnectedError) for call in rate_limit.close.call_args_list)
+
+    @hikari_test_helpers.timeout()
+    async def test__keep_alive_does_not_reconnect_when_its_cancellation_turns_into_an_error(self, client):
+        self._prepare_keep_alive(client)
+        connecting = asyncio.Event()
+        connects = 0
+
+        async def connect(_self):
+            nonlocal connects
+            connects += 1
+            connecting.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise errors.GatewayConnectionError("connection aborted") from None
+
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_connect", new=connect),
+            mock.patch.object(time, "time", side_effect=itertools.count(step=100)),
+        ):
+            keep_alive = asyncio.create_task(client._keep_alive())
+            await connecting.wait()
+            keep_alive.cancel()
+            await asyncio.wait((keep_alive,), timeout=1)
+
+        assert connects == 1
+        assert keep_alive.done()
+        assert keep_alive.result() is None
+
+    @hikari_test_helpers.timeout()
+    async def test__keep_alive_finishes_cleanup_when_cancelled_again_while_cleaning_up(self, client):
+        self._prepare_keep_alive(client)
+        lifetime_task = asyncio.get_running_loop().create_future()
+        closing = asyncio.Event()
+        ws = mock.AsyncMock()
+
+        async def send_close(**_):
+            closing.set()
+            await asyncio.Event().wait()
+
+        ws.send_close.side_effect = send_close
+
+        def connect():
+            client._ws = ws
+            return (lifetime_task,)
+
+        with mock.patch.object(shard.GatewayShardImpl, "_connect", side_effect=connect):
+            keep_alive = asyncio.create_task(client._keep_alive())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            keep_alive.cancel()
+            await closing.wait()
+            keep_alive.cancel()
+            await asyncio.wait((keep_alive,))
+
+        assert keep_alive.cancelled()
+        assert lifetime_task.cancelled()
+        self._assert_dropped_queues(client, 1)
+        client._event_manager.dispatch.assert_has_awaits(
+            [
+                mock.call(client._event_factory.deserialize_connected_event.return_value, return_tasks=True),
+                mock.call(client._event_factory.deserialize_disconnected_event.return_value, return_tasks=True),
+            ]
+        )
+
+    @hikari_test_helpers.timeout()
+    async def test__keep_alive_stops_when_cancelled_while_backing_off(self, client):
+        self._prepare_keep_alive(client)
+        backing_off = asyncio.Event()
+
+        async def sleep(_delay):
+            backing_off.set()
+            await asyncio.Event().wait()
+
+        with (
+            mock.patch.object(shard.GatewayShardImpl, "_connect", side_effect=ConnectionResetError),
+            mock.patch.object(asyncio, "sleep", new=sleep),
+            mock.patch.object(time, "time", return_value=100),
+        ):
+            keep_alive = asyncio.create_task(client._keep_alive())
+            await backing_off.wait()
+            keep_alive.cancel()
+            await asyncio.wait((keep_alive,))
+
+        assert keep_alive.cancelled()
 
     async def test__keep_alive(self, client):
         event_loop = asyncio.get_running_loop()
@@ -1468,7 +1918,6 @@ class TestGatewayShardImplAsync:
         connect.assert_awaited_once_with()
         first_completed.assert_awaited_once_with(running_task, done_task)
         backoff.return_value.reset.assert_not_called()
-        assert client._is_closing is True
         assert client._ws is None
         client._handshake_event.clear.assert_called_once_with()
         assert running_task.cancelled()
@@ -1572,7 +2021,6 @@ class TestGatewayShardImplAsync:
 
         assert connect.await_count == 2
         assert backoff.return_value.reset.call_count == backoff_resets
-        assert client._is_closing is True
         ws.send_close.assert_has_awaits(
             [
                 mock.call(code=3000, message=b"shard disconnecting temporarily"),
@@ -1604,7 +2052,6 @@ class TestGatewayShardImplAsync:
         client._logger.info.assert_called_once_with(
             "server has closed the connection permanently [code:%s, reason:%s]", 4004, "some reason"
         )
-        assert client._is_closing is False
         assert client._ws is None
         ws.send_close.assert_awaited_once_with(code=3000, message=b"shard disconnecting temporarily")
         client._event_factory.deserialize_disconnected_event.assert_called_once_with(client)
@@ -1732,6 +2179,327 @@ class TestGatewayShardImplAsync:
         assert client._seq == 101
         client._event_manager.consume_raw_event.assert_called_once_with("RESUMED", client, {"some": "test"})
         client._handshake_event.set.assert_called_once_with()
+
+    async def _poll_dispatch(self, client, name, data):
+        payload = {"op": 0, "t": name, "d": data, "s": 101}
+        client._ws = mock.Mock(receive_json=mock.AsyncMock(side_effect=[payload, RuntimeError]))
+
+        with pytest.raises(RuntimeError):
+            await client._poll_events()
+
+    @staticmethod
+    def _ready_payload(guild_ids, **extra):
+        return {
+            "v": 10,
+            "session_id": "session",
+            "resume_gateway_url": "wss://resume.discord.gg",
+            "user": {"id": "42", "username": "me", "discriminator": "0"},
+            "guilds": [{"id": guild_id} for guild_id in guild_ids],
+            **extra,
+        }
+
+    @pytest.mark.parametrize(
+        ("data", "wanted", "subscribed"),
+        [
+            ({"id": "2"}, ["1", "3"], {"1", "3"}),
+            ({"id": "2", "unavailable": True}, ["1", "2", "3"], {"1", "3"}),
+        ],
+    )
+    async def test__poll_events_on_GUILD_DELETE_for_user_drops_only_left_guilds(self, client, data, wanted, subscribed):
+        client._token_type = applications.TokenType.USER
+        client._wanted_guild_ids = dict.fromkeys(("1", "2", "3"))
+        client._subscribed_guild_ids = {"1", "2", "3"}
+        client._handshake_event = mock.Mock()
+
+        await self._poll_dispatch(client, "GUILD_DELETE", data)
+
+        assert list(client._wanted_guild_ids) == wanted
+        assert client._subscribed_guild_ids == subscribed
+        assert not client._guild_subscriptions_wakeup.is_set()
+
+    async def test__poll_events_tracks_guild_subscriptions_for_user(self, client):
+        client._token_type = applications.TokenType.USER
+        client._allowed_guild_ids = frozenset({1, 2, 3})
+        client._handshake_event = mock.Mock()
+
+        await self._poll_dispatch(client, "READY", self._ready_payload(["1", "9", "2"]))
+
+        assert list(client._wanted_guild_ids) == ["1", "2"]
+
+        client._subscribed_guild_ids.update({"1", "2"})
+        client._guild_subscriptions_wakeup.clear()
+        await self._poll_dispatch(client, "GUILD_CREATE", {"id": "8"})
+
+        assert list(client._wanted_guild_ids) == ["1", "2"]
+        assert not client._guild_subscriptions_wakeup.is_set()
+
+        await self._poll_dispatch(client, "GUILD_CREATE", {"id": "3"})
+
+        assert list(client._wanted_guild_ids) == ["1", "2", "3"]
+        assert client._subscribed_guild_ids == {"1", "2"}
+        assert client._guild_subscriptions_wakeup.is_set()
+
+        client._subscribed_guild_ids.add("3")
+        client._guild_subscriptions_wakeup.clear()
+        await self._poll_dispatch(client, "GUILD_DELETE", {"id": "2", "unavailable": True})
+        await self._poll_dispatch(client, "GUILD_CREATE", {"id": "2"})
+
+        assert list(client._wanted_guild_ids) == ["1", "2", "3"]
+        assert client._subscribed_guild_ids == {"1", "3"}
+        assert client._guild_subscriptions_wakeup.is_set()
+
+        await self._poll_dispatch(client, "READY", self._ready_payload(["3"]))
+
+        assert list(client._wanted_guild_ids) == ["3"]
+
+    async def test__poll_events_survives_malformed_user_dispatch(self, client, caplog):
+        client._token_type = applications.TokenType.USER
+        client._allowed_guild_ids = frozenset({1})
+        client._handshake_event = mock.Mock()
+        client._event_manager.consume_raw_event = mock.Mock()
+
+        with caplog.at_level("ERROR", logger=client._logger.name):
+            await self._poll_dispatch(client, "GUILD_CREATE", {"id": "not a snowflake"})
+
+        client._event_manager.consume_raw_event.assert_called_once_with(
+            "GUILD_CREATE", client, {"id": "not a snowflake"}
+        )
+        assert "failed to track user session state from GUILD_CREATE" in caplog.text
+
+    async def test__poll_events_does_not_track_guild_subscriptions_for_bot(self, client):
+        client._handshake_event = mock.Mock()
+
+        await self._poll_dispatch(client, "READY", self._ready_payload(["1", "2"]))
+        await self._poll_dispatch(client, "GUILD_CREATE", {"id": "3"})
+
+        assert client._wanted_guild_ids == {}
+        assert not client._guild_subscriptions_wakeup.is_set()
+
+    @pytest.mark.parametrize(
+        ("token_type", "expected_token", "expected_calls"),
+        [(applications.TokenType.BOT, "lol", []), (applications.TokenType.USER, "rotated", [mock.call("rotated")])],
+    )
+    async def test__poll_events_on_READY_applies_auth_token_only_for_user(
+        self, client, token_type, expected_token, expected_calls
+    ):
+        client._token_type = token_type
+        client._token_refresh_callback = callback = mock.Mock()
+        client._handshake_event = mock.Mock()
+
+        await self._poll_dispatch(client, "READY", self._ready_payload([], auth_token="rotated"))
+
+        assert client._token == expected_token
+        assert callback.call_args_list == expected_calls
+        client._handshake_event.set.assert_called_once_with()
+
+    @pytest.mark.parametrize("token_type", [applications.TokenType.BOT, applications.TokenType.USER])
+    async def test__poll_events_on_READY_never_passes_auth_token_on(self, client, token_type):
+        client._token_type = token_type
+        client._handshake_event = mock.Mock()
+        client._event_manager.consume_raw_event = mock.Mock()
+
+        await self._poll_dispatch(client, "READY", self._ready_payload([], auth_token="rotated"))
+
+        name, _, data = client._event_manager.consume_raw_event.call_args.args
+        assert name == "READY"
+        assert "auth_token" not in data
+        assert data["session_id"] == "session"
+
+    async def test__poll_events_on_GUILD_CREATE_for_user_resubscribes_sent_guild(self, client):
+        client._token_type = applications.TokenType.USER
+        client._wanted_guild_ids = dict.fromkeys(("1", "2"))
+        client._subscribed_guild_ids = {"1", "2"}
+        client._handshake_event = mock.Mock()
+
+        await self._poll_dispatch(client, "GUILD_CREATE", {"id": "2"})
+
+        assert client._subscribed_guild_ids == {"1"}
+        assert client._guild_subscriptions_wakeup.is_set()
+
+    async def test__poll_events_on_READY_when_token_refresh_callback_raises(self, client):
+        client._token_type = applications.TokenType.USER
+        client._token_refresh_callback = mock.Mock(side_effect=RuntimeError("boom"))
+        client._handshake_event = mock.Mock()
+
+        await self._poll_dispatch(client, "READY", self._ready_payload([], auth_token="rotated"))
+
+        assert client._token == "rotated"
+        assert client._session_id == "session"
+        client._handshake_event.set.assert_called_once_with()
+
+    async def test__send_guild_subscriptions_sends_unsent_guilds_in_paced_batches(self, client, monkeypatch):
+        guild_ids = [str(guild_id) for guild_id in range(10**18, 10**18 + 200)]
+        client._wanted_guild_ids = dict.fromkeys(guild_ids)
+        client._subscribed_guild_ids = set(guild_ids[:5])
+        send_json = mock.AsyncMock()
+        sleep = mock.AsyncMock()
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        await client._send_guild_subscriptions()
+
+        payloads = [call.args[0] for call in send_json.await_args_list]
+        assert len(payloads) > 1
+        assert all(payload["op"] == 37 for payload in payloads)
+        assert all(len(client._dumps(payload["d"])) <= 4_000 for payload in payloads)
+        assert all(call.kwargs == {} for call in send_json.await_args_list)
+        sent = [guild_id for payload in payloads for guild_id in payload["d"]["subscriptions"]]
+        assert sent == guild_ids[5:]
+        assert payloads[0]["d"]["subscriptions"][guild_ids[5]] == {
+            "typing": True,
+            "threads": True,
+            "activities": True,
+            "member_updates": True,
+            "thread_member_lists": [],
+            "members": [],
+            "channels": {},
+        }
+        assert sleep.await_args_list == [mock.call(0.2)] * len(payloads)
+        assert client._subscribed_guild_ids == set(guild_ids)
+
+    @pytest.mark.parametrize(
+        ("event", "sent", "subscribed"),
+        [("GUILD_CREATE", [["1", "2"], ["2"]], {"1", "2"}), ("GUILD_DELETE", [["1", "2"]], {"1"})],
+    )
+    async def test__send_guild_subscriptions_when_guild_changes_while_sending(
+        self, client, monkeypatch, event, sent, subscribed
+    ):
+        client._token_type = applications.TokenType.USER
+        client._wanted_guild_ids = dict.fromkeys(("1", "2"))
+        batches = []
+
+        async def send_json(_self, payload):
+            batches.append(list(payload["d"]["subscriptions"]))
+            if len(batches) == 1:
+                client._handle_user_dispatch(event, {"id": "2"})
+
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(asyncio, "sleep", mock.AsyncMock())
+
+        await client._send_guild_subscriptions()
+
+        assert batches == sent
+        assert client._subscribed_guild_ids == subscribed
+
+    async def test__send_guild_subscriptions_resets_failures_after_a_sent_batch(self, client, monkeypatch):
+        client._wanted_guild_ids = dict.fromkeys(("1", "2"))
+        reset = ConnectionResetError("reset")
+        send_json = mock.AsyncMock(side_effect=[reset, reset, reset, None, reset, None])
+        sleep = mock.AsyncMock()
+        monkeypatch.setattr(shard, "_GUILD_SUBSCRIPTIONS_MAX_SIZE", 0)
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        await client._send_guild_subscriptions()
+
+        assert [list(call.args[0]["d"]["subscriptions"]) for call in send_json.await_args_list] == [
+            ["1"],
+            ["1"],
+            ["1"],
+            ["1"],
+            ["2"],
+            ["2"],
+        ]
+        assert client._subscribed_guild_ids == {"1", "2"}
+        assert sleep.await_args_list == [
+            mock.call(1.0),
+            mock.call(2.0),
+            mock.call(3.0),
+            mock.call(0.2),
+            mock.call(1.0),
+            mock.call(0.2),
+        ]
+
+    async def test__send_guild_subscriptions_retries_failed_batch(self, client, monkeypatch):
+        client._wanted_guild_ids = dict.fromkeys(("1", "2"))
+        send_json = mock.AsyncMock(side_effect=[ConnectionResetError("reset"), None])
+        sleep = mock.AsyncMock()
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        await client._send_guild_subscriptions()
+
+        assert send_json.await_count == 2
+        assert send_json.await_args_list[0] == send_json.await_args_list[1]
+        assert client._subscribed_guild_ids == {"1", "2"}
+        assert sleep.await_args_list == [mock.call(1.0), mock.call(0.2)]
+
+    async def test__send_guild_subscriptions_gives_up_after_bounded_retries(self, client, monkeypatch, caplog):
+        client._wanted_guild_ids = dict.fromkeys(("1", "2"))
+        send_json = mock.AsyncMock(side_effect=ConnectionResetError("reset"))
+        sleep = mock.AsyncMock()
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        with caplog.at_level("WARNING", logger=client._logger.name):
+            await client._send_guild_subscriptions()
+
+        assert send_json.await_count == 4
+        assert sleep.await_count == 3
+        assert client._subscribed_guild_ids == set()
+        assert "gave up sending guild subscriptions" in caplog.text
+
+    @hikari_test_helpers.timeout()
+    async def test__subscribe_guilds_sends_only_what_this_connection_has_not_sent(self, client, monkeypatch):
+        client._wanted_guild_ids = dict.fromkeys(("1", "2"))
+        client._subscribed_guild_ids = {"1", "2"}
+        sent = []
+
+        async def send_json(_self, payload):
+            sent.append(list(payload["d"]["subscriptions"]))
+
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(shard, "_GUILD_SUBSCRIPTIONS_INTERVAL", 0)
+
+        async def settle():
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+        worker = asyncio.create_task(client._subscribe_guilds())
+        try:
+            await settle()
+            assert sent == [["1", "2"]]
+
+            await settle()
+            assert sent == [["1", "2"]]
+
+            client._wanted_guild_ids["3"] = None
+            client._guild_subscriptions_wakeup.set()
+            await settle()
+            assert sent == [["1", "2"], ["3"]]
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+    @hikari_test_helpers.timeout()
+    async def test__subscribe_guilds_starts_over_after_giving_up_when_a_guild_arrived(self, client, monkeypatch):
+        client._token_type = applications.TokenType.USER
+        client._wanted_guild_ids = dict.fromkeys(("1",))
+        attempts = []
+
+        async def send_json(_self, payload):
+            attempts.append(list(payload["d"]["subscriptions"]))
+            if len(attempts) == 1:
+                client._handle_user_dispatch("GUILD_CREATE", {"id": "2"})
+            if len(attempts) <= 4:
+                raise ConnectionResetError("reset")
+
+        monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
+        monkeypatch.setattr(shard, "_GUILD_SUBSCRIPTIONS_INTERVAL", 0)
+        monkeypatch.setattr(shard, "_GUILD_SUBSCRIPTIONS_RETRY_DELAY", 0)
+
+        worker = asyncio.create_task(client._subscribe_guilds())
+        try:
+            for _ in range(50):
+                await asyncio.sleep(0)
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+        assert attempts == [["1"], ["1", "2"], ["1", "2"], ["1", "2"], ["1", "2"]]
+        assert client._subscribed_guild_ids == {"1", "2"}
 
     async def test__poll_events_on_dispatch_when_RATE_LIMITED(self, client):
         data = {"opcode": 8, "retry_after": 12.5, "meta": {"guild_id": "123123", "nonce": "anonce"}}

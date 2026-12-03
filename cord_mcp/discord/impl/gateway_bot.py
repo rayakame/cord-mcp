@@ -80,14 +80,19 @@ def _validate_activity(activity: serde.UnsetNoneOr[presences.Activity]) -> None:
         )
 
 
-async def _close_resource(name: str, awaitable: typing.Awaitable[typing.Any]) -> None:
-    future = asyncio.ensure_future(awaitable)
+async def _join_shard(shard: gateway_shard.GatewayShard) -> None:
+    # Runs a loop iteration after GatewayBot.join() was called, when a close may have finished already.
+    if shard.is_alive:
+        await shard.join()
 
+
+async def _close_resource(name: str, awaitable: typing.Awaitable[typing.Any]) -> None:
+    # Awaited in place: a task for it could be cancelled before it ever ran, leaving the resource open.
     try:
-        await future
+        await awaitable
     except Exception as ex:
         asyncio.get_running_loop().call_exception_handler(
-            {"message": f"{name} raised an exception during shut down", "future": future, "exception": ex}
+            {"message": f"{name} raised an exception during shut down", "exception": ex}
         )
 
 
@@ -229,8 +234,10 @@ class GatewayBot(traits.GatewayBotAware):
         The kind of token provided: bot, user, or bearer. Bearer tokens can
         only use the REST client, not this Gateway client.
     max_retries
-        Maximum number of times a request will be retried if
-        it fails with a `5xx` status.
+        Maximum number of times a request will be retried if it fails
+        with a `5xx` status or a connection error. Rate-limited (`429`)
+        responses are retried up to the same number of times, counted
+        separately.
 
         Will default to 3 if set to [`None`][].
     proxy_settings
@@ -295,6 +302,7 @@ class GatewayBot(traits.GatewayBotAware):
         "_cache",
         "_capabilities",
         "_closed_event",
+        "_closer",
         "_closing_event",
         "_dumps",
         "_event_factory",
@@ -304,12 +312,14 @@ class GatewayBot(traits.GatewayBotAware):
         "_intents",
         "_is_user",
         "_loads",
-        "_on_token_refresh",
         "_proxy_settings",
         "_rest",
+        "_rest_closer",
         "_shards",
+        "_start_window",
         "_token",
         "_token_id",
+        "_token_refresh_listeners",
         "_token_type",
         "shards",
     )
@@ -348,7 +358,10 @@ class GatewayBot(traits.GatewayBotAware):
 
         # Settings and state
         self._closed_event: asyncio.Event | None = None
+        self._closer: asyncio.Future[None] | None = None
         self._closing_event: asyncio.Event | None = None
+        self._rest_closer: asyncio.Task[None] | None = None
+        self._start_window: tuple[asyncio.Task[None], ...] | None = None
         self._executor = executor
         self._http_settings = http_settings if http_settings is not None else config_impl.HTTPSettings()
         self._intents = intents
@@ -357,10 +370,8 @@ class GatewayBot(traits.GatewayBotAware):
         self._token = token.strip()
         self._token_type = applications.TokenType(token_type.title())
         self._is_user = self._token_type is applications.TokenType.USER
-        self._on_token_refresh: typing.Callable[[str], None] = self._handle_rotated_token
+        self._token_refresh_listeners: list[typing.Callable[[str], None]] = []
         self._allowed_guild_ids = allowed_guild_ids
-        if self._is_user:
-            self._capabilities |= capabilities_.GatewayCapabilities.AUTH_TOKEN_REFRESH
         try:
             self._token_id = applications.get_token_id(self._token)
         except ValueError:
@@ -425,10 +436,33 @@ class GatewayBot(traits.GatewayBotAware):
         """Current token, which may have been rotated by Discord since startup."""
         return self._token
 
+    def add_token_refresh_listener(self, listener: typing.Callable[[str], None], /) -> None:
+        """Call `listener` with the new token whenever Discord rotates it in `READY`.
+
+        The bot and its REST client already use the new token when the
+        listener runs. Exceptions raised by the listener are logged and ignored.
+        Adding the same listener again has no effect.
+        """
+        if listener not in self._token_refresh_listeners:
+            self._token_refresh_listeners.append(listener)
+
+    def remove_token_refresh_listener(self, listener: typing.Callable[[str], None], /) -> None:
+        """Stop calling `listener` on token rotation; unknown listeners are ignored."""
+        if listener in self._token_refresh_listeners:
+            self._token_refresh_listeners.remove(listener)
+
     def _handle_rotated_token(self, token: str) -> None:
         self._token = token
         self._rest.set_token(token)
         _LOGGER.info("Discord rotated the auth token; using the new token for this session")
+
+        for listener in tuple(self._token_refresh_listeners):
+            try:
+                listener(token)
+            except Exception as ex:
+                # Neither the exception text nor the listener's repr may be logged; both can contain the token.
+                name = getattr(listener, "__qualname__", type(listener).__qualname__)
+                _LOGGER.error("token refresh listener %s raised %s", name, type(ex).__name__)
 
     @property
     @typing.override
@@ -507,26 +541,59 @@ class GatewayBot(traits.GatewayBotAware):
 
     @typing.override
     async def close(self) -> None:
-        if not self._closed_event or not self._closing_event:
-            msg = "Cannot close an inactive bot"
-            raise errors.ComponentStateConflictError(msg)
+        while True:
+            closed_event = self._closed_event
+            closing_event = self._closing_event
+            if not closed_event or not closing_event:
+                msg = "Cannot close an inactive bot"
+                raise errors.ComponentStateConflictError(msg)
 
-        if self._closing_event.is_set():
-            await self.join()
-            return
+            closer = self._closer
+            if closer is None:
+                break
 
-        _LOGGER.info("bot requested to shut down")
-        self._closing_event.set()
+            # The running close() waits for the closing shard that waits for this listener.
+            if aio.waiting_owner() in self._shards.values():
+                return
 
-        await self._event_manager.dispatch(self._event_factory.deserialize_stopping_event(), return_tasks=True)
-        _LOGGER.log(ux.TRACE, "StoppingEvent dispatch completed, now beginning termination")
+            await asyncio.wait((closer,))
+            if self._closed_event is not closed_event:
+                return
 
-        shards = tuple(_close_resource(f"shard {s.id}", s.close()) for s in self._shards.values() if s.is_alive)
+        closer = self._closer = asyncio.get_running_loop().create_future()
+        try:
+            await self._close(closed_event, closing_event)
+        finally:
+            closer.set_result(None)
+            self._closer = None
 
-        for coro in asyncio.as_completed(shards):
-            await coro
+    async def _close(self, closed_event: asyncio.Event, closing_event: asyncio.Event) -> None:
+        # Already set when a cancelled close() ran before, which dispatched StoppingEvent then.
+        if not closing_event.is_set():
+            _LOGGER.info("bot requested to shut down")
+            closing_event.set()
 
-        await _close_resource("rest", self._rest.close())
+            await self._event_manager.dispatch(self._event_factory.deserialize_stopping_event(), return_tasks=True)
+            _LOGGER.log(ux.TRACE, "StoppingEvent dispatch completed, now beginning termination")
+
+        # Started eagerly: a task cancelled before its first step would never close its shard.
+        await asyncio.gather(
+            *(
+                asyncio.create_task(_close_resource(f"shard {s.id}", s.close()), eager_start=True)
+                for s in self._shards.values()
+                if s.is_alive
+            )
+        )
+        # Shards still starting are not in _shards yet; start() closes them itself.
+        if self._start_window is not None:
+            await asyncio.wait(self._start_window)
+
+        # A cancelled close() must not interrupt the REST close, so the next close() waits for it instead.
+        if self._rest_closer is None and self._rest.is_alive:
+            self._rest_closer = asyncio.create_task(_close_resource("rest", self._rest.close()), eager_start=True)
+        if self._rest_closer is not None:
+            await asyncio.wait((self._rest_closer,))
+            self._rest_closer = None
 
         # Clear out cache and shard map
         self._cache.clear()
@@ -534,7 +601,7 @@ class GatewayBot(traits.GatewayBotAware):
 
         await self._event_manager.dispatch(self._event_factory.deserialize_stopped_event(), return_tasks=True)
 
-        self._closed_event.set()
+        closed_event.set()
         self._closed_event = None
         self._closing_event = None
 
@@ -663,7 +730,9 @@ class GatewayBot(traits.GatewayBotAware):
             msg = "Cannot wait for an inactive bot to join"
             raise errors.ComponentStateConflictError(msg)
 
-        await aio.first_completed(self._closed_event.wait(), *(s.join() for s in self._shards.values()))
+        await aio.first_completed(
+            self._closed_event.wait(), *(_join_shard(s) for s in self._shards.values() if s.is_alive)
+        )
 
     def listen(
         self, *event_types: type[base_events.EventT]
@@ -886,8 +955,10 @@ class GatewayBot(traits.GatewayBotAware):
         with signals.handle_interrupts(
             enabled=enable_signal_handlers, loop=loop, propagate_interrupts=propagate_interrupts
         ):
+            # An interrupt escapes run_until_complete() but leaves its task running.
+            task: asyncio.Task[None] | None = None
             try:
-                loop.run_until_complete(
+                task = loop.create_task(
                     self.start(
                         activity=activity,
                         afk=afk,
@@ -900,16 +971,19 @@ class GatewayBot(traits.GatewayBotAware):
                         startup_window_delay=startup_window_delay,
                     )
                 )
+                loop.run_until_complete(task)
 
-                loop.run_until_complete(self.join())
+                task = loop.create_task(self.join())
+                loop.run_until_complete(task)
 
             finally:
                 try:
-                    if self._closing_event:
-                        if self._closing_event.is_set():
-                            loop.run_until_complete(self._closing_event.wait())
-                        else:
-                            loop.run_until_complete(self.close())
+                    if self.is_alive:
+                        loop.run_until_complete(self.close())
+
+                    if task is not None and not task.done():
+                        task.cancel()
+                        loop.run_until_complete(asyncio.wait((task,)))
 
                     if close_passed_executor and self._executor is not None:
                         _LOGGER.debug("shutting down executor %s", self._executor)
@@ -1009,7 +1083,8 @@ class GatewayBot(traits.GatewayBotAware):
 
         start_time = time.time()
         self._closed_event = asyncio.Event()
-        self._closing_event = asyncio.Event()
+        # close() resets the attribute to None once it is done, which can happen during any await below.
+        closing_event = self._closing_event = asyncio.Event()
 
         self._rest.start()
 
@@ -1066,21 +1141,22 @@ class GatewayBot(traits.GatewayBotAware):
                 try:
                     async with asyncio.timeout(startup_window_delay):
                         await aio.first_completed(
-                            self._closing_event.wait(), *(shard.join() for shard in self._shards.values())
+                            closing_event.wait(), *(shard.join() for shard in self._shards.values())
                         )
-
-                    if self._closing_event.is_set():
-                        return
-
-                    _LOGGER.critical("one or more shards closed while starting; shutting down")
-                    msg = "One or more shards closed while starting"
-                    raise RuntimeError(msg)
                 except TimeoutError:
                     # new window starts.
                     pass
+                else:
+                    if not closing_event.is_set():
+                        _LOGGER.critical("one or more shards closed while starting; shutting down")
+                        msg = "One or more shards closed while starting"
+                        raise RuntimeError(msg)
 
-            gather = asyncio.gather(
-                *(
+            if closing_event.is_set():
+                return
+
+            starting = tuple(
+                asyncio.ensure_future(
                     self._start_one_shard(
                         activity=activity,
                         afk=afk,
@@ -1090,12 +1166,24 @@ class GatewayBot(traits.GatewayBotAware):
                         shard_id=shard_id,
                         shard_count=shard_count,
                         url=gateway_url,
+                        closing_event=closing_event,
                     )
-                    for shard_id in window
                 )
+                for shard_id in window
             )
 
-            await aio.first_completed(self._closing_event.wait(), gather)
+            self._start_window = starting
+            try:
+                await aio.first_completed(closing_event.wait(), asyncio.gather(*starting))
+            finally:
+                try:
+                    # gather() leaves the other shards of the window starting when one of them fails.
+                    await aio.cancel_and_wait(starting)
+                finally:
+                    self._start_window = None
+
+        if closing_event.is_set():
+            return
 
         await self._event_manager.dispatch(self._event_factory.deserialize_started_event(), return_tasks=True)
 
@@ -1391,6 +1479,7 @@ class GatewayBot(traits.GatewayBotAware):
         shard_id: int,
         shard_count: int,
         url: str,
+        closing_event: asyncio.Event,
     ) -> None:
         new_shard = shard_impl.GatewayShardImpl(
             http_settings=self._http_settings,
@@ -1411,7 +1500,7 @@ class GatewayBot(traits.GatewayBotAware):
             shard_count=shard_count,
             token=self._token,
             token_type=self._token_type,
-            token_refresh_callback=self._on_token_refresh,
+            token_refresh_callback=self._handle_rotated_token,
             url=url,
         )
         try:
@@ -1428,6 +1517,11 @@ class GatewayBot(traits.GatewayBotAware):
         if not new_shard.is_alive:
             msg = f"shard {shard_id} shut down immediately when starting"
             raise RuntimeError(msg)
+
+        # close() may already have collected the shards to close, so this one would be left running.
+        if closing_event.is_set():
+            await _close_resource(f"shard {shard_id}", new_shard.close())
+            return
 
         _LOGGER.debug("shard %s started successfully in %.1fms", shard_id, (end - start) * 1_000)
         self._shards[shard_id] = new_shard

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from http import HTTPStatus
 from typing import Any
 
+import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from cord_mcp.discord.errors import ForbiddenError, NotFoundError
+from cord_mcp.discord.errors import ClientHTTPResponseError, ForbiddenError, NotFoundError, RateLimitTooLongError
+from cord_mcp.discord.internal import routes
 from cord_mcp.mcp.server import create_mcp_server
 from cord_mcp.runtime.engine import CordMCPEngine
 from tests.mcp.conftest import (
@@ -604,3 +607,42 @@ async def test_search_messages_bm25_filters_auto_backfill_and_store_stats(
     assert ch_stats_by_id[str(CH_TEXT_ID)]["fully_backfilled"] is True
     assert ch_stats_by_id[str(CH_TEXT_ID)]["channel_name"] == "general"
     assert engine.store.is_open
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            RateLimitTooLongError(
+                route=routes.GET_CHANNEL_MESSAGE.compile(channel=CH_TEXT_ID, message=999),
+                is_global=False,
+                retry_after=620.0,
+                max_retry_after=300.0,
+                reset_at=0.0,
+                limit=None,
+                period=None,
+            ),
+            "Discord rate limited this request for 620s",
+        ),
+        (
+            ClientHTTPResponseError(
+                "https://discord.com/api/v10/channels/1/messages/999",
+                HTTPStatus.TOO_MANY_REQUESTS,
+                CIMultiDictProxy(CIMultiDict({"Retry-After": "12"})),
+                b"",
+            ),
+            "Discord 429 Too Many Requests",
+        ),
+    ],
+)
+async def test_rate_limit_errors_are_explained(
+    mcp_client: MCPTestClient, spec_rest_client: Any, error: Exception, expected: str
+) -> None:
+    spec_rest_client.fetch_message.side_effect = error
+
+    result = await mcp_client.call_tool("get_message", {"channel_id": str(CH_TEXT_ID), "message_id": "999"})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert expected in text
+    assert "rate limit" in text.lower()

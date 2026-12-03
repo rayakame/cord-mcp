@@ -17,7 +17,7 @@ import pytest
 from cord_mcp.config import CordMCPConfig
 from cord_mcp.discord import serde
 from cord_mcp.discord.api.cache import Cache
-from cord_mcp.discord.applications import OwnGuild
+from cord_mcp.discord.applications import OwnGuild, TokenType
 from cord_mcp.discord.audit_logs import (
     AuditLog,
     AuditLogChange,
@@ -1394,6 +1394,7 @@ def sample_entities() -> dict[str, Any]:
 def spec_rest_client(sample_entities: dict[str, Any]) -> Any:
     """Signature-enforced `RESTClientImpl` autospec wired with realistic Discord entities."""
     rest = create_autospec(RESTClientImpl, instance=True)
+    rest.token_type = TokenType.BOT
     e = sample_entities
 
     guild_channels = [
@@ -1875,6 +1876,7 @@ async def gateway_engine(spec_rest_client: Any, sample_entities: dict[str, Any])
     cache.get_voice_state.side_effect = lambda g, u: vs_map.get(Snowflake(int(u))) if int(g) == GUILD_ID else None
 
     bot = create_autospec(GatewayBot, instance=True)
+    bot.token_type = TokenType.BOT
     bot.cache = cache
     bot.rest = spec_rest_client
     bot.intents = Intents.ALL

@@ -197,6 +197,11 @@ class ManualRateLimiter(BurstRateLimiter):
 
         await future
 
+    @typing.override
+    def close(self, exception: Exception | None = None) -> None:
+        super().close(exception)
+        self.reset_at = None
+
     def throttle(self, retry_after: float) -> None:
         """Perform the throttling rate limiter logic.
 
@@ -226,6 +231,7 @@ class ManualRateLimiter(BurstRateLimiter):
             self.throttle_task.cancel()
 
         loop = asyncio.get_running_loop()
+        self.reset_at = time.time() + retry_after
         self.throttle_task = loop.create_task(self.unlock_later(retry_after))
 
     async def unlock_later(self, retry_after: float) -> None:
@@ -254,7 +260,9 @@ class ManualRateLimiter(BurstRateLimiter):
 
         while self.queue:
             next_future = self.queue.pop(0)
-            next_future.set_result(None)
+            # The waiter may have been cancelled while queued
+            if not next_future.done():
+                next_future.set_result(None)
         self.throttle_task = None
 
     def get_time_until_reset(self, now: float) -> float:

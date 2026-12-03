@@ -34,6 +34,10 @@ def _emoji_store_key(emoji: Emoji | str) -> str:
     return reaction_emoji_key(str(emoji), None)
 
 
+def _token_label(engine: CordMCPEngine) -> str:
+    return "OAuth2 bearer tokens" if engine.token_type == "bearer" else "User tokens"
+
+
 async def _index_and_serialize(engine: CordMCPEngine, msg: Message, guild_id: int | None) -> dict[str, Any]:
     stored = message_to_stored(msg, guild_id_override=guild_id)
     if engine.config.auto_index_rest and engine.store.is_open:
@@ -278,7 +282,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
                 else (await engine.rest.fetch_message(cid, mid)).author.id
             )
             if existing_author_id != me.id:
-                msg = "User tokens can only edit messages authored by the authenticated account."
+                msg = f"{_token_label(engine)} can only edit messages authored by the authenticated account."
                 raise ValueError(msg)
         existing_is_v2 = bool(
             stored_existing is not None and (stored_existing.flags & int(MessageFlag.IS_COMPONENTS_V2))
@@ -321,6 +325,8 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
                 reply_mention=effective_reply,
             )
 
+        # Only passed when needed, so REST clients predating the parameter keep working for other edits.
+        flags_only_kwargs: dict[str, Any] = {"omit_allowed_mentions": True} if flags_only else {}
         edited = await engine.rest.edit_message(
             cid,
             mid,
@@ -330,7 +336,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
             attachments=attachments_arg,
             **mentions_kwargs,
             flags=flags_arg,
-            omit_allowed_mentions=flags_only,
+            **flags_only_kwargs,
         )
         return await _index_and_serialize(engine, edited, guild_id)
 
@@ -509,7 +515,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
                 stored.author_id if stored is not None else (await engine.rest.fetch_message(cid, mid)).author.id
             )
             if author_id != me.id:
-                msg = "User tokens can only end polls on messages authored by the authenticated account."
+                msg = f"{_token_label(engine)} can only end polls on messages authored by the authenticated account."
                 raise ValueError(msg)
 
         updated = await engine.rest.end_poll(cid, mid)

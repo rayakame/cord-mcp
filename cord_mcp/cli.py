@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import functools
 import json
 import logging
 import os
@@ -15,13 +17,19 @@ from typing import Any
 from cord_mcp import __version__
 from cord_mcp.config import ConnectionMode, CordMCPConfig, LogLevel, RateLimitMode, TransportMode, default_db_path
 from cord_mcp.discord.applications import TokenType
-from cord_mcp.discord.errors import ForbiddenError, HikariError
-from cord_mcp.discord.impl.rest import RESTApp
+from cord_mcp.discord.errors import ForbiddenError, HikariError, UnauthorizedError
+from cord_mcp.discord.impl.rest import RESTApp, RESTClientImpl
 from cord_mcp.mcp.server import create_mcp_server
-from cord_mcp.runtime.engine import CordMCPEngine
+from cord_mcp.runtime.engine import CordMCPEngine, claim_client_data_dir, release_client_data_dir
 from cord_mcp.runtime.serializers import serialize_guild, serialize_user
 from cord_mcp.store.message_store import MessageStore
-from cord_mcp.token import TokenTypeSetting, resolve_token_type
+from cord_mcp.token import (
+    DEFAULT_PROBE_BUDGET,
+    ResolvedTokenType,
+    TokenResolutionError,
+    TokenTypeSetting,
+    open_detected_client,
+)
 
 
 def _configure_stderr_logging(level: str) -> None:
@@ -46,7 +54,10 @@ def _add_common_server_args(parser: argparse.ArgumentParser, *, is_subparser: bo
         "--token-type",
         choices=("auto", "bot", "user", "bearer"),
         default=str_default,
-        help="Token type: 'auto' (default, probes Discord), 'bot', 'user', or 'bearer' (OAuth2).",
+        help=(
+            "Token type: 'auto' (default; tries bot, then user once if rejected; bearer only for tokens without a dot), "
+            "'bot', 'user', or 'bearer'."
+        ),
     )
     parser.add_argument(
         "--mode",
@@ -63,7 +74,7 @@ def _add_common_server_args(parser: argparse.ArgumentParser, *, is_subparser: bo
         "--rate-limit-mode",
         choices=("auto", "normal", "safe"),
         default=str_default,
-        help="REST pacing: 'auto' (default, safe for user tokens), 'normal', or 'safe'.",
+        help="REST pacing: 'auto' (default, safe for user and bearer tokens), 'normal', or 'safe'.",
     )
     parser.add_argument(
         "--db-path",
@@ -258,39 +269,81 @@ async def _run_stats(db_path_raw: str | None, guild_id_raw: str | None) -> int:
     return 0
 
 
-async def _run_check_token(token_arg: str | None, token_type_arg: TokenTypeSetting | None = None) -> int:
-    config = CordMCPConfig.from_env(token=token_arg, token_type=token_type_arg, mode="rest", db_path=":memory:")
-    token_type = await resolve_token_type(config.token, config.token_type)
+async def _run_check_token(
+    token_arg: str | None, token_type_arg: TokenTypeSetting | None = None, db_path_arg: str | None = None
+) -> int:
+    config = CordMCPConfig.from_env(token=token_arg, token_type=token_type_arg, mode="rest", db_path=db_path_arg)
+    claim = claim_client_data_dir(config.db_path)
+    try:
+        return await _check_token(config)
+    finally:
+        release_client_data_dir(claim)
+
+
+async def _open_check_client(token: str, token_type: ResolvedTokenType) -> tuple[RESTApp, RESTClientImpl]:
     rest_app = RESTApp()
     await rest_app.start()
-    hikari_type = TokenType(token_type.title())
     try:
-        async with rest_app.acquire(config.token, hikari_type) as client:
-            me = await client.fetch_my_user()
-            try:
-                guilds = await client.fetch_my_guilds()
-                guild_count: int | None = len(guilds)
-                guild_payload: list[dict[str, Any]] | None = [serialize_guild(g) for g in guilds]
-                guilds_error: str | None = None
-            except ForbiddenError:
-                guild_count = None
-                guild_payload = None
-                guilds_error = "token lacks the 'guilds' scope"
-            payload = {
-                "ok": True,
-                "token_type": token_type,
-                "user": serialize_user(me),
-                "bot_user": serialize_user(me),
-                "guild_count": guild_count,
-                "guilds": guild_payload,
-                "guilds_error": guilds_error,
-            }
-            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        client = rest_app.acquire(token, TokenType(token_type.title()))
+        client.start()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await rest_app.close()
+        raise
+    return rest_app, client
+
+
+async def _check_token(config: CordMCPConfig) -> int:
+    try:
+        detected = await open_detected_client(
+            config.token,
+            config.token_type,
+            functools.partial(_open_check_client, config.token),
+            budget=DEFAULT_PROBE_BUDGET,
+        )
+    except TokenResolutionError as exc:
+        sys.stderr.write(f"Token check failed: {exc}\n")
+        return 2
+
+    try:
+        if detected.user is None:
+            reason = detected.unconfirmed or detected.error
+            hint = ""
+            if detected.token_type == "bearer" and isinstance(detected.error, UnauthorizedError):
+                hint = " A bearer token needs the identify scope for GET /users/@me."
+            sys.stderr.write(f"Token check failed: {reason}{hint}\n")
+            return 2
+
+        guild_count: int | None = None
+        guild_payload: list[dict[str, Any]] | None = None
+        guilds_error: str | None = None
+        try:
+            guilds = await detected.client.fetch_my_guilds()
+            guild_count = len(guilds)
+            guild_payload = [serialize_guild(g) for g in guilds]
+        except ForbiddenError, UnauthorizedError:
+            # Only an OAuth2 token can lack the guilds scope; bot and user tokens always may list their guilds.
+            if detected.token_type != "bearer":
+                raise
+            guilds_error = "token lacks the 'guilds' scope"
+        payload = {
+            "ok": True,
+            "token_type": detected.token_type,
+            "user": serialize_user(detected.user),
+            "bot_user": serialize_user(detected.user),
+            "guild_count": guild_count,
+            "guilds": guild_payload,
+            "guilds_error": guilds_error,
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     except HikariError as exc:
         sys.stderr.write(f"Token check failed: {exc}\n")
         return 2
     finally:
-        await rest_app.close()
+        with contextlib.suppress(Exception):
+            await detected.client.close()
+        with contextlib.suppress(Exception):
+            await detected.rest_app.close()
     return 0
 
 
@@ -317,6 +370,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     check_parser = subparsers.add_parser("check-token", help="Verify a Discord token and list accessible guilds.")
     check_parser.add_argument(
+        "--db-path",
+        default=argparse.SUPPRESS,
+        help="Path to SQLite database file; client state for user tokens is kept next to it.",
+    )
+    check_parser.add_argument(
         "--token",
         default=argparse.SUPPRESS,
         help="Discord bot/user/OAuth2 token (defaults to CORD_MCP_TOKEN or DISCORD_TOKEN).",
@@ -342,7 +400,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.command == "stats":
             code = asyncio.run(_run_stats(getattr(args, "db_path", None), args.guild_id))
         elif args.command == "check-token":
-            code = asyncio.run(_run_check_token(getattr(args, "token", None), getattr(args, "token_type", None)))
+            code = asyncio.run(
+                _run_check_token(
+                    getattr(args, "token", None), getattr(args, "token_type", None), getattr(args, "db_path", None)
+                )
+            )
         else:
             code = asyncio.run(_run_serve(args))
     except KeyboardInterrupt:

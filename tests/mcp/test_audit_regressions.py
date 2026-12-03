@@ -227,7 +227,7 @@ async def test_engine_start_closes_store_and_rest_app_on_startup_failure(monkeyp
         return fake_bot
 
     monkeypatch.setattr(CordMCPEngine, "_create_gateway_bot", _failing_bot_factory)
-    gw_cfg = CordMCPConfig(token="test-bot-token", mode="gateway", intents="unprivileged", db_path=":memory:")
+    gw_cfg = CordMCPConfig(token="a.b.c", mode="gateway", intents="unprivileged", db_path=":memory:")
     gw_engine = CordMCPEngine(gw_cfg)
     with pytest.raises(RuntimeError, match="gateway boom"):
         await gw_engine.start()

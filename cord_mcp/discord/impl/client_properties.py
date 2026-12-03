@@ -30,13 +30,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import os
 import re
 import time
+import types
 import typing
 import uuid
+import zoneinfo
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,7 +59,7 @@ _LAUNCH_SIGNATURE_BITS: typing.Final[int] = 0x801010081008002081004001000800
 _REQUEST_TIMEOUT: typing.Final[float] = 3.0
 
 _LOGGER = logging.getLogger(__name__)
-_CACHE_TTL: typing.Final[float] = 6 * 60 * 60
+_SCRAPE_RETRY_INTERVAL: typing.Final[float] = 5 * 60
 
 
 @dataclass(slots=True, frozen=True)
@@ -65,7 +69,7 @@ class ClientProperties:
     user_agent: str
     encoded_super_properties: str
     gateway_properties: dict[str, typing.Any]
-    client_hints: dict[str, str]
+    http_headers: Mapping[str, str]
     installation_id: str
     build_number: int
     browser_version: int
@@ -73,9 +77,44 @@ class ClientProperties:
 
 _data_dir: Path | None = None
 _cached: ClientProperties | None = None
-_cached_at: float = 0.0
-_lock: asyncio.Lock | None = None
-_lock_loop: asyncio.AbstractEventLoop | None = None
+_retry_at: float | None = None
+_refresh_task: asyncio.Task[None] | None = None
+
+
+_TIMEZONE_FILE: typing.Final[str] = "/etc/timezone"
+_LOCALTIME_LINK: typing.Final[str] = "/etc/localtime"
+
+
+def _timezone_candidates() -> Iterator[str]:
+    yield os.environ.get("TZ", "").strip().removeprefix(":")
+    try:
+        with open(_TIMEZONE_FILE, encoding="utf-8") as file:
+            yield file.read().strip()
+    except OSError:
+        pass
+    try:
+        yield os.readlink(_LOCALTIME_LINK)
+    except OSError:
+        pass
+
+
+def _as_zone_name(candidate: str) -> str | None:
+    _, marker, tail = candidate.partition("/zoneinfo/")
+    name = tail if marker else candidate
+    try:
+        zoneinfo.ZoneInfo(name)
+    except ValueError, OSError, zoneinfo.ZoneInfoNotFoundError:
+        return None
+    return name
+
+
+@functools.cache
+def _local_timezone() -> str:
+    # Browsers send an IANA zone name; POSIX TZ rules or file paths would stand out.
+    for candidate in _timezone_candidates():
+        if name := _as_zone_name(candidate):
+            return name
+    return "UTC"
 
 
 def _env_int(name: str) -> int | None:
@@ -100,6 +139,12 @@ def _launch_signature() -> str:
     return str(uuid.UUID(int=uuid.uuid4().int & ~_LAUNCH_SIGNATURE_BITS))
 
 
+@functools.cache
+def _launch_ids() -> tuple[str, str, str]:
+    # The web client keeps these for the whole launch; REST and IDENTIFY must report the same launch.
+    return str(uuid.uuid4()), str(uuid.uuid4()), _launch_signature()
+
+
 def set_data_dir(path: Path | None) -> None:
     """Use a caller-provided data directory for persistent client state."""
     global _data_dir
@@ -120,18 +165,30 @@ def _installation_id() -> str:
     installation_id = f"{int(time.time() * 1000)}.{uuid.uuid4().hex}"
     try:
         path.mkdir(parents=True, exist_ok=True)
-        temp = file.with_suffix(".tmp")
-        temp.write_text(installation_id, encoding="ascii")
-        temp.chmod(0o600)
-        temp.replace(file)
+        _write_private(file, installation_id)
     except OSError:
         pass
     return installation_id
 
 
+def _write_private(file: Path, content: str) -> None:
+    temp = file.with_name(f"{file.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        try:
+            os.write(fd, content.encode("ascii"))
+        finally:
+            os.close(fd)
+        os.replace(temp, file)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def _build(build_number: int, browser_version: int) -> ClientProperties:
     user_agent = _format_user_agent(browser_version)
     installation_id = _installation_id()
+    client_launch_id, client_heartbeat_session_id, launch_signature = _launch_ids()
     properties: dict[str, typing.Any] = {
         "os": "Windows",
         "browser": "Chrome",
@@ -148,10 +205,10 @@ def _build(build_number: int, browser_version: int) -> ClientProperties:
         "client_build_number": build_number,
         "client_event_source": None,
         "has_client_mods": False,
-        "client_launch_id": str(uuid.uuid4()),
+        "client_launch_id": client_launch_id,
         "client_app_state": "unfocused",
-        "client_heartbeat_session_id": str(uuid.uuid4()),
-        "launch_signature": _launch_signature(),
+        "client_heartbeat_session_id": client_heartbeat_session_id,
+        "launch_signature": launch_signature,
         "installation_id": installation_id,
     }
     encoded = base64.b64encode(json.dumps(properties, separators=(",", ":")).encode("ascii")).decode("ascii")
@@ -161,8 +218,19 @@ def _build(build_number: int, browser_version: int) -> ClientProperties:
         "gateway_connect_reasons": "AppSkeleton",
     }
     brand_version = str(browser_version)
-    client_hints = {
-        "Priority": "u=0, i",
+    http_headers = {
+        "User-Agent": user_agent,
+        "X-Super-Properties": encoded,
+        "X-Discord-Locale": "en-US",
+        "X-Discord-Timezone": _local_timezone(),
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://discord.com/channels/@me",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+        "X-Installation-ID": installation_id,
+        "Priority": "u=1, i",
         "Sec-CH-UA": f'"Chromium";v="{brand_version}", "Google Chrome";v="{brand_version}", "Not:A-Brand";v="99"',
         "Sec-CH-UA-Mobile": "?0",
         "Sec-CH-UA-Platform": '"Windows"',
@@ -171,7 +239,7 @@ def _build(build_number: int, browser_version: int) -> ClientProperties:
         user_agent=user_agent,
         encoded_super_properties=encoded,
         gateway_properties=gateway_properties,
-        client_hints=client_hints,
+        http_headers=types.MappingProxyType(http_headers),
         installation_id=installation_id,
         build_number=build_number,
         browser_version=browser_version,
@@ -225,34 +293,39 @@ async def _fetch_values() -> tuple[int | None, int | None]:
 
 
 async def get_client_properties() -> ClientProperties:
-    """Return process-wide browser client properties, scraping them once when possible."""
-    global _cached, _cached_at, _lock, _lock_loop
-    if _cached is not None and time.monotonic() - _cached_at < _CACHE_TTL:
+    """Return the process-wide browser client properties, fetched once per process.
+
+    If neither value can be scraped, fallbacks are used and scraping is retried at most every five minutes.
+    """
+    global _refresh_task
+    if _cached is not None and not _retry_due():
         return _cached
 
     loop = asyncio.get_running_loop()
-    if _lock is None or _lock_loop is not loop:
-        _lock = asyncio.Lock()
-        _lock_loop = loop
-    async with _lock:
-        if _cached is None or time.monotonic() - _cached_at >= _CACHE_TTL:
-            previous = _cached
-            build_number, browser_version = await _fetch_values()
-            total_failure = build_number is None and browser_version is None
-            if build_number is None:
-                build_number = previous.build_number if previous is not None else _FALLBACK_BUILD_NUMBER
-                _LOGGER.warning("could not scrape the Discord client build number, using %s", build_number)
-            if browser_version is None:
-                browser_version = previous.browser_version if previous is not None else _FALLBACK_BROWSER_VERSION
-                _LOGGER.warning("could not scrape the Chrome version, using %s", browser_version)
-            if (
-                previous is not None
-                and previous.build_number == build_number
-                and previous.browser_version == browser_version
-            ):
-                _cached_at = time.monotonic() - (_CACHE_TTL - 300 if total_failure else 0)
-            else:
-                _cached = _build(build_number, browser_version)
-                _cached_at = time.monotonic() - (_CACHE_TTL - 300 if total_failure else 0)
+    task = _refresh_task
+    if task is None or task.done() or task.get_loop() is not loop:
+        task = _refresh_task = loop.create_task(_refresh(), name="client properties refresh")
+    # A caller that gives up (e.g. a token check's time budget) must not throw the scrape away.
+    await asyncio.shield(task)
     assert _cached is not None
     return _cached
+
+
+def _retry_due() -> bool:
+    return _retry_at is not None and time.monotonic() >= _retry_at
+
+
+async def _refresh() -> None:
+    global _cached, _retry_at
+    previous = _cached
+    build_number, browser_version = await _fetch_values()
+    total_failure = build_number is None and browser_version is None
+    if build_number is None:
+        build_number = previous.build_number if previous is not None else _FALLBACK_BUILD_NUMBER
+        _LOGGER.warning("could not scrape the Discord client build number, using %s", build_number)
+    if browser_version is None:
+        browser_version = previous.browser_version if previous is not None else _FALLBACK_BROWSER_VERSION
+        _LOGGER.warning("could not scrape the Chrome version, using %s", browser_version)
+    if previous is None or (previous.build_number, previous.browser_version) != (build_number, browser_version):
+        _cached = await asyncio.to_thread(_build, build_number, browser_version)
+    _retry_at = time.monotonic() + _SCRAPE_RETRY_INTERVAL if total_failure else None

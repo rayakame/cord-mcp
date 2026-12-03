@@ -26,6 +26,11 @@ class TestNormalizeBotToken:
         assert normalize_token("Bearer token", "bot") == ("token", "bot")
         assert normalize_token("Bot token", "user") == ("token", "user")
 
+    @pytest.mark.parametrize("raw", ["Bot Bearer secret", "bot bearer", "Bearer Bot secret", "bearer bot"])
+    def test_rejects_mixed_prefixes(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="both"):
+            normalize_token(raw)
+
     def test_rejects_empty_tokens(self) -> None:
         with pytest.raises(ValueError, match="empty"):
             normalize_bot_token("   ")

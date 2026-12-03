@@ -32,11 +32,11 @@ import asyncio
 import contextlib
 import csv
 import datetime
-import functools
 import hashlib
 import http
 import io
 import logging
+import math
 import os
 import platform
 import sys
@@ -98,24 +98,15 @@ _LOGGER: typing.Final[logging.Logger] = logging.getLogger("cord_mcp.discord.rest
 
 _APPLICATION_JSON: typing.Final[str] = "application/json"
 _TEXT_CSV: typing.Final[str] = "text/csv"
-_ACCEPT_HEADER: typing.Final[str] = sys.intern("Accept")
-_ACCEPT_LANGUAGE_HEADER: typing.Final[str] = sys.intern("Accept-Language")
 _AUTHORIZATION_HEADER: typing.Final[str] = sys.intern("Authorization")
-_ORIGIN_HEADER: typing.Final[str] = sys.intern("Origin")
-_REFERER_HEADER: typing.Final[str] = sys.intern("Referer")
-_SEC_FETCH_DEST_HEADER: typing.Final[str] = sys.intern("Sec-Fetch-Dest")
-_SEC_FETCH_MODE_HEADER: typing.Final[str] = sys.intern("Sec-Fetch-Mode")
-_SEC_FETCH_SITE_HEADER: typing.Final[str] = sys.intern("Sec-Fetch-Site")
-_X_DISCORD_LOCALE_HEADER: typing.Final[str] = sys.intern("X-Discord-Locale")
-_X_DISCORD_TIMEZONE_HEADER: typing.Final[str] = sys.intern("X-Discord-Timezone")
-_X_INSTALLATION_ID_HEADER: typing.Final[str] = sys.intern("X-Installation-ID")
-_X_SUPER_PROPERTIES_HEADER: typing.Final[str] = sys.intern("X-Super-Properties")
 _HTTP_USER_AGENT: typing.Final[str] = (
     f"DiscordBot ({about.__url__}, {about.__version__}) {about.__author__} "
     f"AIOHTTP/{aiohttp.__version__} "
     f"{platform.python_implementation()}/{platform.python_version()} {platform.system()} {platform.architecture()[0]}"
 )
 _USER_AGENT_HEADER: typing.Final[str] = sys.intern("User-Agent")
+_ORIGIN_HEADER: typing.Final[str] = sys.intern("Origin")
+_NO_ORIGIN_METHODS: typing.Final[frozenset[str]] = frozenset(("GET", "HEAD"))
 _X_AUDIT_LOG_REASON_HEADER: typing.Final[str] = sys.intern("X-Audit-Log-Reason")
 _X_RATELIMIT_BUCKET_HEADER: typing.Final[str] = sys.intern("X-RateLimit-Bucket")
 _X_RATELIMIT_LIMIT_HEADER: typing.Final[str] = sys.intern("X-RateLimit-Limit")
@@ -153,14 +144,21 @@ class RESTApp(traits.ExecutorAware):
         Maximum number of seconds to sleep for when rate limited. If a rate
         limit occurs that is longer than this value, then a
         [`cord_mcp.discord.errors.RateLimitTooLongError`][] will be raised instead of waiting.
+        The same applies to the total wait for `429`s on a used-up bucket
+        (see `max_retries`).
 
         This is provided since some endpoints may respond with non-sensible
         rate limits.
 
         Defaults to five minutes if unspecified.
     max_retries
-        Maximum number of times a request will be retried if
-        it fails with a `5xx` status.
+        Maximum number of times a request will be retried after a `5xx`
+        status or a connection error, and, counted separately, after a
+        `429` rate limit. A `429` for a used-up bucket (`X-RateLimit-Scope: user`
+        and no requests remaining) with a `retry_after` above 0 is waited out
+        without counting, until the waits for such `429`s would add up to more
+        than `max_rate_limit`; then [`cord_mcp.discord.errors.RateLimitTooLongError`][]
+        is raised.
 
         Defaults to 3 if set to [`None`][].
     proxy_settings
@@ -341,34 +339,36 @@ class RESTApp(traits.ExecutorAware):
         )
 
 
-@functools.lru_cache(maxsize=128)
-def _parse_retry_after(raw: str | None) -> float | None:
-    if not raw:
+def _parse_retry_after(raw: object) -> float | None:
+    if not isinstance(raw, str | int | float):
         return None
     try:
-        return float(raw)
+        value = float(raw)
+    except OverflowError, ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _parse_bucket_headers(headers: typing.Mapping[str, str]) -> tuple[int, int, float, float] | None:
+    try:
+        limit = int(headers.get(_X_RATELIMIT_LIMIT_HEADER, "1"))
+        remaining = int(headers.get(_X_RATELIMIT_REMAINING_HEADER, "1"))
+        reset_at = float(headers.get(_X_RATELIMIT_RESET_HEADER, "0"))
+        reset_after = float(headers.get(_X_RATELIMIT_RESET_AFTER_HEADER, "0"))
     except ValueError:
         return None
+    if not math.isfinite(reset_at) or not math.isfinite(reset_after) or reset_after < 0:
+        return None
+    return limit, remaining, reset_at, reset_after
 
 
-@functools.cache
-def _local_timezone() -> str:
-    timezone = os.environ.get("TZ", "").strip().lstrip(":")
-    if timezone and not timezone.startswith("/") and ":" not in timezone:
-        return timezone
+def _is_used_up_bucket(headers: typing.Mapping[str, str]) -> bool:
+    if headers.get(_X_RATELIMIT_SCOPE_HEADER) != "user":
+        return False
     try:
-        with open("/etc/timezone", encoding="utf-8") as file:
-            timezone = file.read().strip()
-    except OSError:
-        try:
-            target = os.readlink("/etc/localtime")
-        except OSError:
-            return "UTC"
-        marker = "/zoneinfo/"
-        if marker in target:
-            return target.split(marker, 1)[1]
-        return "UTC"
-    return timezone if timezone and "/" in timezone and not timezone.startswith("/") else "UTC"
+        return int(headers.get(_X_RATELIMIT_REMAINING_HEADER, "1")) <= 0
+    except ValueError:
+        return False
 
 
 def _stringify_http_message(headers: data_binding.Headers, body: bytes | None) -> str:
@@ -379,9 +379,18 @@ def _stringify_http_message(headers: data_binding.Headers, body: bytes | None) -
 
     if body:
         string += "\n\n    "
-        string += body.decode()
+        string += body.decode(errors="replace")
 
     return string
+
+
+async def _read_body_for_trace(response: aiohttp.ClientResponse) -> bytes | None:
+    try:
+        return await response.read()
+    except (TimeoutError, aiohttp.ClientError) as ex:
+        # Re-arm the error so the request's own read fails exactly as it would without TRACE logging.
+        response.content.set_exception(ex)
+        return None
 
 
 def _serialize_color_gradient(gradient: colors.ColorGradient, /) -> data_binding.JSONObject:
@@ -561,7 +570,6 @@ class RESTClientImpl(rest_api.RESTClient):
         "_rest_url",
         "_token",
         "_token_type",
-        "_user_safe_defaults",
     )
 
     def __init__(
@@ -676,8 +684,12 @@ class RESTClientImpl(rest_api.RESTClient):
             self._min_request_interval = 0.1
         if self._bucket_manager_owner and not self._max_rate_limit_explicit:
             self._bucket_manager.max_rate_limit = 900.0
-        if self._close_event is not None and self._request_semaphore is None and self._max_concurrent_requests:
-            self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
+        if self._close_event is not None and self._request_semaphore is None:
+            self._request_semaphore = self._create_request_semaphore()
+
+    def _create_request_semaphore(self) -> asyncio.Semaphore | None:
+        limit = self._max_concurrent_requests
+        return asyncio.Semaphore(limit) if limit is not None and limit > 0 else None
 
     def set_token(self, token: str) -> None:
         """Replace the authentication token, e.g. after Discord rotated it in `READY`."""
@@ -722,8 +734,7 @@ class RESTClientImpl(rest_api.RESTClient):
         asyncio.get_running_loop()
 
         self._close_event = asyncio.Event()
-        if self._max_concurrent_requests is not None and self._max_concurrent_requests > 0:
-            self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
+        self._request_semaphore = self._create_request_semaphore()
 
         if self._client_session_owner:
             self._client_session = net.create_client_session(
@@ -813,23 +824,23 @@ class RESTClientImpl(rest_api.RESTClient):
         )
 
     @contextlib.asynccontextmanager
-    async def _request_slot(self) -> typing.AsyncGenerator[None]:
+    async def _request_slot(self, compiled_route: routes.CompiledRoute) -> typing.AsyncGenerator[aiohttp.ClientSession]:
         semaphore = self._request_semaphore
-        if semaphore is not None:
-            async with semaphore:
-                await self._pace_request()
-                yield
-            return
+        async with semaphore if semaphore is not None else contextlib.nullcontext():
+            await self._pace_request(compiled_route)
+            session = self._client_session
+            if self._close_event is None or session is None:
+                msg = "Cannot use an inactive REST client"
+                raise errors.ComponentStateConflictError(msg)
+            yield session
 
-        await self._pace_request()
-        yield
-
-    async def _pace_request(self) -> None:
-        interval = self._min_request_interval
-        if not interval or interval <= 0:
-            return
+    async def _pace_request(self, compiled_route: routes.CompiledRoute) -> None:
         loop = asyncio.get_running_loop()
         while True:
+            await self._bucket_manager.acquire_global(compiled_route)
+            interval = self._min_request_interval
+            if not interval or interval <= 0:
+                return
             now = loop.time()
             if not self._last_request_at or now - self._last_request_at >= interval:
                 self._last_request_at = now
@@ -855,37 +866,8 @@ class RESTClientImpl(rest_api.RESTClient):
             msg = "Cannot use an inactive REST client"
             raise errors.ComponentStateConflictError(msg)
 
-        assert self._client_session is not None  # This will never be None here
-
-        headers = data_binding.StringMapBuilder()
-        if self._token_type is applications.TokenType.USER:
-            properties = await client_properties_impl.get_client_properties()
-            headers.put(_USER_AGENT_HEADER, properties.user_agent)
-            headers.put(_X_SUPER_PROPERTIES_HEADER, properties.encoded_super_properties)
-            headers.put(_X_DISCORD_LOCALE_HEADER, "en-US")
-            headers.put(_X_DISCORD_TIMEZONE_HEADER, _local_timezone())
-            headers.put(_ACCEPT_HEADER, "*/*")
-            headers.put(_ACCEPT_LANGUAGE_HEADER, "en-US,en;q=0.9")
-            headers.put(_ORIGIN_HEADER, "https://discord.com")
-            headers.put(_REFERER_HEADER, "https://discord.com/channels/@me")
-            headers.put(_SEC_FETCH_DEST_HEADER, "empty")
-            headers.put(_SEC_FETCH_MODE_HEADER, "cors")
-            headers.put(_SEC_FETCH_SITE_HEADER, "same-origin")
-            headers.put(_X_INSTALLATION_ID_HEADER, properties.installation_id)
-            for name, value in properties.client_hints.items():
-                headers.put(name, value)
-        else:
-            headers.put(_USER_AGENT_HEADER, _HTTP_USER_AGENT)
-        # As per the docs, UTF-8 characters are only supported here if it's url-encoded.
-        headers.put(_X_AUDIT_LOG_REASON_HEADER, reason, conversion=urllib.parse.quote)
-
-        auth_is_default = auth is msgspec.UNSET
-        if auth_is_default:
-            auth = self._token
-        bucket_auth = self._bucket_auth_key if auth == self._token else auth
-
-        if auth:
-            headers[_AUTHORIZATION_HEADER] = auth
+        uses_client_token = auth is msgspec.UNSET
+        bucket_auth = self._bucket_auth_key if uses_client_token or auth == self._token else auth
 
         data: aiohttp.BytesPayload | aiohttp.FormData | None = None
         if json is not None:
@@ -903,15 +885,18 @@ class RESTClientImpl(rest_api.RESTClient):
         # save a little memory when nothing goes wrong
         backoff: rate_limits.ExponentialBackOff | None = None
         retry_count = 0
+        rate_limit_retry_count = 0
+        used_up_wait = 0.0
         trace_logging_enabled = _LOGGER.isEnabledFor(ux.TRACE)
 
         while True:
             async with response_stack:
                 try:
-                    if auth_is_default:
-                        auth = self._token
-                        if auth:
-                            headers[_AUTHORIZATION_HEADER] = auth
+                    browser_headers = (
+                        (await client_properties_impl.get_client_properties()).http_headers
+                        if self._token_type is applications.TokenType.USER
+                        else None
+                    )
                     if form_builder:
                         data = await form_builder.build(request_stack, executor=self._executor)
 
@@ -919,6 +904,23 @@ class RESTClientImpl(rest_api.RESTClient):
                         await request_stack.enter_async_context(
                             self._bucket_manager.acquire_bucket(compiled_route, bucket_auth)
                         )
+
+                    # The slot stays held until the response is consumed, so concurrency limits cover body reads.
+                    session = await response_stack.enter_async_context(self._request_slot(compiled_route))
+
+                    headers = data_binding.StringMapBuilder()
+                    if browser_headers is None:
+                        headers.put(_USER_AGENT_HEADER, _HTTP_USER_AGENT)
+                    else:
+                        headers.extend(browser_headers)
+                        # Browsers omit Origin on same-origin GET and HEAD requests (Fetch spec).
+                        if compiled_route.method not in _NO_ORIGIN_METHODS:
+                            headers.put(_ORIGIN_HEADER, urls.BASE_URL)
+                    # As per the docs, UTF-8 characters are only supported here if it's url-encoded.
+                    headers.put(_X_AUDIT_LOG_REASON_HEADER, reason, conversion=urllib.parse.quote)
+                    request_auth = self._token if uses_client_token else auth
+                    if request_auth:
+                        headers[_AUTHORIZATION_HEADER] = request_auth
 
                     if trace_logging_enabled:
                         uuid = time.uuid()
@@ -933,27 +935,20 @@ class RESTClientImpl(rest_api.RESTClient):
                         start = time.time()
 
                     # Make the request.
-                    async with self._request_slot():
-                        response = await response_stack.enter_async_context(
-                            self._client_session.request(
-                                compiled_route.method,
-                                url,
-                                headers=headers,
-                                params=query,
-                                data=data,
-                                allow_redirects=self._http_settings.max_redirects is not None,
-                                # Ignored by aiohttp when redirects are disabled, but it must be an int
-                                max_redirects=self._http_settings.max_redirects or 0,
-                                proxy=self._proxy_settings.url,
-                                proxy_headers=self._proxy_settings.all_headers,
-                            )
+                    response = await response_stack.enter_async_context(
+                        session.request(
+                            compiled_route.method,
+                            url,
+                            headers=headers,
+                            params=query,
+                            data=data,
+                            allow_redirects=self._http_settings.max_redirects is not None,
+                            # Ignored by aiohttp when redirects are disabled, but it must be an int
+                            max_redirects=self._http_settings.max_redirects or 0,
+                            proxy=self._proxy_settings.url,
+                            proxy_headers=self._proxy_settings.all_headers,
                         )
-                        if hasattr(response, "read"):
-                            try:
-                                await response.read()
-                            except (TimeoutError, aiohttp.ClientConnectionError) as exc:
-                                # Headers arrived, so the server may already have applied the write; do not resubmit.
-                                raise errors.HTTPError(message=f"response body read failed: {exc}") from exc
+                    )
 
                     if trace_logging_enabled:
                         time_taken = (time.time() - start) * 1_000  # pyright: ignore[reportPossiblyUnboundVariable]
@@ -964,7 +959,7 @@ class RESTClientImpl(rest_api.RESTClient):
                             response.status,
                             response.reason,
                             time_taken,
-                            _stringify_http_message(response.headers, await response.read()),
+                            _stringify_http_message(response.headers, await _read_body_for_trace(response)),
                         )
 
                     # Ensure we are not rate limited, and update rate limiting headers where appropriate.
@@ -986,6 +981,7 @@ class RESTClientImpl(rest_api.RESTClient):
                     )
                     retry_count += 1
 
+                    await response_stack.aclose()
                     await asyncio.sleep(sleep_time)
                     continue
 
@@ -993,9 +989,25 @@ class RESTClientImpl(rest_api.RESTClient):
                     await request_stack.aclose()
 
                 if time_before_retry is not None:
-                    if retry_count >= self._max_retries:
+                    # The cap is for 429s we cannot explain; a used-up bucket frees up after retry_after, unless
+                    # another user of the token keeps it used up, so those waits are bounded in time instead.
+                    if time_before_retry > 0 and _is_used_up_bucket(response.headers):
+                        used_up_wait += time_before_retry
+                        if used_up_wait > self._bucket_manager.max_rate_limit:
+                            raise errors.RateLimitTooLongError(
+                                route=compiled_route,
+                                is_global=False,
+                                retry_after=used_up_wait,
+                                max_retry_after=self._bucket_manager.max_rate_limit,
+                                reset_at=time.time() + time_before_retry,
+                                limit=None,
+                                period=None,
+                            )
+                    elif rate_limit_retry_count >= self._max_retries:
                         raise await net.generate_error_response(response)
-                    retry_count += 1
+                    else:
+                        rate_limit_retry_count += 1
+                    await response_stack.aclose()
                     await asyncio.sleep(time_before_retry)
                     continue
 
@@ -1031,10 +1043,18 @@ class RESTClientImpl(rest_api.RESTClient):
                         self._max_retries - retry_count,
                     )
 
+                    await response_stack.aclose()
                     await asyncio.sleep(sleep_time)
                     continue
 
                 raise await net.generate_error_response(response)
+
+    def _pause_for_edge_rate_limit(self, headers: typing.Mapping[str, str]) -> None:
+        # Each 429 counts toward Discord's invalid request limit: never resend, and keep other requests off the edge.
+        retry_after = _parse_retry_after(headers.get("Retry-After"))
+        if retry_after:
+            _LOGGER.warning("rate limited by Cloudflare, pausing all requests for %.2fs", retry_after)
+            self._bucket_manager.throttle(retry_after)
 
     @typing.final
     async def _parse_ratelimits(
@@ -1046,32 +1066,43 @@ class RESTClientImpl(rest_api.RESTClient):
         # does not need to be retried.
         resp_headers = response.headers
         bucket = resp_headers.get(_X_RATELIMIT_BUCKET_HEADER)
-        remaining = int(resp_headers.get(_X_RATELIMIT_REMAINING_HEADER, "1"))
 
         if bucket:
-            limit = int(resp_headers.get(_X_RATELIMIT_LIMIT_HEADER, "1"))
-            reset_at = float(resp_headers.get(_X_RATELIMIT_RESET_HEADER, "0"))
-            reset_after = float(resp_headers.get(_X_RATELIMIT_RESET_AFTER_HEADER, "0"))
-            if not compiled_route.route.has_ratelimits:
-                # This should theoretically never see the light of day, but it scares me that Discord might
-                # pull a funny one and this may go unnoticed, so better safe to have it!
-                _LOGGER.error(
-                    "Received an unexpected bucket header for '%s'. "
-                    "The route will be treated as having a ratelimit for the duration of this applications runtime. "
-                    "If you see this, please report it to the maintainers so the route can be updated!",
+            bucket_headers = _parse_bucket_headers(resp_headers)
+            if bucket_headers is None:
+                # The response itself stands; failing it would make callers resend a request Discord already handled.
+                _LOGGER.warning(
+                    "ignoring malformed rate limit headers for bucket %s on '%s' "
+                    "[limit:%r, remaining:%r, reset:%r, reset-after:%r]",
+                    bucket,
                     compiled_route.route,
+                    resp_headers.get(_X_RATELIMIT_LIMIT_HEADER),
+                    resp_headers.get(_X_RATELIMIT_REMAINING_HEADER),
+                    resp_headers.get(_X_RATELIMIT_RESET_HEADER),
+                    resp_headers.get(_X_RATELIMIT_RESET_AFTER_HEADER),
                 )
-                compiled_route.route.has_ratelimits = True
+            else:
+                limit, remaining, reset_at, reset_after = bucket_headers
+                if not compiled_route.route.has_ratelimits:
+                    # This should theoretically never see the light of day, but it scares me that Discord might
+                    # pull a funny one and this may go unnoticed, so better safe to have it!
+                    _LOGGER.error(
+                        "Received an unexpected bucket header for '%s'. "
+                        "The route will be treated as having a ratelimit for the duration of this applications "
+                        "runtime. If you see this, please report it to the maintainers so the route can be updated!",
+                        compiled_route.route,
+                    )
+                    compiled_route.route.has_ratelimits = True
 
-            self._bucket_manager.update_rate_limits(
-                compiled_route=compiled_route,
-                authentication=authentication,
-                bucket_header=bucket,
-                remaining_header=remaining,
-                limit_header=limit,
-                reset_at=reset_at,
-                reset_after=reset_after,
-            )
+                self._bucket_manager.update_rate_limits(
+                    compiled_route=compiled_route,
+                    authentication=authentication,
+                    bucket_header=bucket,
+                    remaining_header=remaining,
+                    limit_header=limit,
+                    reset_at=reset_at,
+                    reset_after=reset_after,
+                )
 
         if response.status != http.HTTPStatus.TOO_MANY_REQUESTS:
             return None
@@ -1095,22 +1126,11 @@ class RESTClientImpl(rest_api.RESTClient):
         # or if the ratelimiting logic goes wrong, we will get a 429 and expect the
         # "remaining" header to be zeroed, or even negative as I don't trust that there
         # isn't some weird edge case here somewhere in Discord's implementation.
-        # We can safely retry if this happens as acquiring the bucket will handle
-        # this.
+        # The local bucket does not take over that count, so wait out `retry_after` like any other 429.
         scope = resp_headers.get(_X_RATELIMIT_SCOPE_HEADER, "route")
 
-        if scope == "user" and remaining <= 0:
-            _LOGGER.warning(
-                "rate limited on bucket %s, maybe you are running more than one bot on this token? Retrying request...",
-                bucket,
-            )
-            return 0
-
         if response.content_type != _APPLICATION_JSON:
-            retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
-            if retry_after is not None and retry_after <= self._bucket_manager.max_rate_limit:
-                _LOGGER.warning("Cloudflare rate limit, backing off for %.2fs", retry_after)
-                return retry_after
+            self._pause_for_edge_rate_limit(resp_headers)
             # We don't know exactly what this could imply. It is likely Cloudflare interfering
             # but I'd rather we just give up than do something resulting in multiple failed
             # requests repeatedly.
@@ -1125,11 +1145,9 @@ class RESTClientImpl(rest_api.RESTClient):
         raw_body = self._loads(await response.read())
         assert isinstance(raw_body, dict)
         body = typing.cast("data_binding.JSONObject", raw_body)
-        if "retry_after" not in body:
-            retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
-            if retry_after is not None and retry_after <= self._bucket_manager.max_rate_limit:
-                _LOGGER.warning("Cloudflare rate limit, backing off for %.2fs", retry_after)
-                return retry_after
+        body_retry_after = _parse_retry_after(body.get("retry_after"))
+        if body_retry_after is None:
+            self._pause_for_edge_rate_limit(resp_headers)
             # This is most probably a Cloudflare ban, so just output the entire
             # body to the console and abort the request.
             raise errors.HTTPResponseError(
@@ -1140,7 +1158,6 @@ class RESTClientImpl(rest_api.RESTClient):
                 str(body),
             )
 
-        body_retry_after = float(body["retry_after"])
         reason = body.get("message", "none")
 
         if body.get("global", False) is True:
@@ -1152,14 +1169,22 @@ class RESTClientImpl(rest_api.RESTClient):
             self._bucket_manager.throttle(body_retry_after)
             return 0
 
-        _LOGGER.warning(
-            "rate limited on a %s sub bucket on bucket %s (reason: '%s'). You should consider lowering the number "
-            "of requests you make to '%s'. Backing off and retrying request...",
-            scope,
-            bucket,
-            reason,
-            compiled_route.route,
-        )
+        if _is_used_up_bucket(resp_headers):
+            _LOGGER.warning(
+                "rate limited on bucket %s, maybe you are running more than one bot on this token? "
+                "Backing off for %.2fs and retrying request...",
+                bucket,
+                body_retry_after,
+            )
+        else:
+            _LOGGER.warning(
+                "rate limited on a %s sub bucket on bucket %s (reason: '%s'). You should consider lowering the number "
+                "of requests you make to '%s'. Backing off and retrying request...",
+                scope,
+                bucket,
+                reason,
+                compiled_route.route,
+            )
 
         if body_retry_after > self._bucket_manager.max_rate_limit:
             raise errors.RateLimitTooLongError(
@@ -1839,7 +1864,6 @@ class RESTClientImpl(rest_api.RESTClient):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: msgspec.UnsetType | int | messages_.MessageFlag = msgspec.UNSET,
-        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         route = routes.POST_CHANNEL_MESSAGES.compile(channel=channel)
         body, form_builder = self._build_message_payload(
@@ -2321,7 +2345,6 @@ class RESTClientImpl(rest_api.RESTClient):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: msgspec.UnsetType | int | messages_.MessageFlag = msgspec.UNSET,
-        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         # int(ExecutableWebhook) isn't guaranteed to be valid nor the ID used to execute this entity as a webhook.
         webhook_id = webhook if isinstance(webhook, int) else webhook.webhook_id
@@ -2397,7 +2420,6 @@ class RESTClientImpl(rest_api.RESTClient):
             snowflakes.SnowflakeishSequence[users_.PartialUser | guilds.Member] | bool
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
-        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         # int(ExecutableWebhook) isn't guaranteed to be valid nor the ID used to execute this entity as a webhook.
         webhook_id = webhook if isinstance(webhook, int) else webhook.webhook_id
@@ -2417,7 +2439,6 @@ class RESTClientImpl(rest_api.RESTClient):
             mentions_everyone=mentions_everyone,
             user_mentions=user_mentions,
             role_mentions=role_mentions,
-            include_allowed_mentions=not omit_allowed_mentions,
             edit=True,
         )
 
