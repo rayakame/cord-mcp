@@ -1,6 +1,6 @@
 [project]
 name = "cord-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-performance Discord MCP server for bots and user tokens with Gateway state cache, SQLite FTS5 message search, and a streamlined Discord API v10 engine."
 readme = "README.md"
 license = "MIT"
