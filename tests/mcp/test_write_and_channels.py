@@ -10,10 +10,11 @@ import pytest
 
 from cord_mcp.discord.channels import ChannelFlag, PermissionOverwriteType
 from cord_mcp.discord.emojis import CustomEmoji
-from cord_mcp.discord.errors import ForbiddenError
+from cord_mcp.discord.errors import ForbiddenError, RateLimitTooLongError
 from cord_mcp.discord.files import Bytes
 from cord_mcp.discord.impl import config as config_impl
 from cord_mcp.discord.impl.rest import RESTClientImpl
+from cord_mcp.discord.internal import routes
 from cord_mcp.discord.messages import MessageFlag
 from cord_mcp.discord.snowflakes import Snowflake
 from cord_mcp.runtime.converters import message_to_stored
@@ -380,6 +381,31 @@ async def test_edit_message_user_token_leaves_unreadable_authors_to_discord(
     engine._token_type = token_type  # type: ignore[assignment]
     spec_rest_client.fetch_message.side_effect = ForbiddenError(
         url="https://discord.com/api/v10/channels/1/messages/2", headers={}, raw_body=b"", message="Missing Access"
+    )
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
+async def test_edit_message_user_token_defers_to_discord_when_the_author_lookup_is_rate_limited(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.fetch_message.side_effect = RateLimitTooLongError(
+        route=routes.GET_CHANNEL_MESSAGE.compile(channel=CH_TEXT_ID, message=MSG_TARGET_ID),
+        is_global=False,
+        retry_after=1200.0,
+        max_retry_after=900.0,
+        reset_at=0.0,
+        limit=None,
+        period=None,
     )
     spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
 

@@ -7,7 +7,7 @@ import msgspec
 from cord_mcp.discord import serde
 from cord_mcp.discord.components import COMPONENT_V2_TYPES
 from cord_mcp.discord.emojis import CustomEmoji, Emoji
-from cord_mcp.discord.errors import ForbiddenError
+from cord_mcp.discord.errors import ForbiddenError, RateLimitTooLongError
 from cord_mcp.discord.messages import Message, MessageFlag
 from cord_mcp.discord.snowflakes import Snowflake
 from cord_mcp.mcp.common import EngineGetter, register_tool
@@ -48,8 +48,8 @@ async def _known_author_id(
         return stored.author_id
     try:
         return int((await engine.rest.fetch_message(channel_id, message_id)).author.id)
-    except ForbiddenError:
-        # Reading a message needs READ_MESSAGE_HISTORY, editing one's own does not; Discord rejects foreign ones itself.
+    except ForbiddenError, RateLimitTooLongError:
+        # Discord rejects foreign messages itself, so an unreadable author must not block a write it would allow.
         return None
 
 
