@@ -646,7 +646,10 @@ class RESTClientImpl(rest_api.RESTClient):
         return self._token_type
 
     def apply_safe_defaults(self) -> None:
-        """Apply conservative pacing where no explicit values were given."""
+        """Apply conservative pacing where no explicit values were given.
+
+        A maximum of exactly 300 seconds is indistinguishable from the default and is raised to 900.
+        """
         if self._max_concurrent_requests is None:
             self._max_concurrent_requests = 2
         if self._min_request_interval is None:
