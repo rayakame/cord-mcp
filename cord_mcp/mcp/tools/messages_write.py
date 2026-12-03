@@ -7,7 +7,9 @@ import msgspec
 from cord_mcp.discord import serde
 from cord_mcp.discord.components import COMPONENT_V2_TYPES
 from cord_mcp.discord.emojis import CustomEmoji, Emoji
+from cord_mcp.discord.errors import ForbiddenError, RateLimitTooLongError
 from cord_mcp.discord.messages import Message, MessageFlag
+from cord_mcp.discord.snowflakes import Snowflake
 from cord_mcp.mcp.common import EngineGetter, register_tool
 from cord_mcp.mcp.protocol import MCPServer
 from cord_mcp.runtime.converters import (
@@ -24,6 +26,7 @@ from cord_mcp.runtime.converters import (
 )
 from cord_mcp.runtime.engine import CordMCPEngine
 from cord_mcp.runtime.serializers import serialize_stored_message
+from cord_mcp.store.models import StoredMessage
 
 __all__ = ["register_messages_write_tools"]
 
@@ -32,6 +35,22 @@ def _emoji_store_key(emoji: Emoji | str) -> str:
     if isinstance(emoji, CustomEmoji):
         return reaction_emoji_key(emoji.name, emoji.id)
     return reaction_emoji_key(str(emoji), None)
+
+
+def _token_label(engine: CordMCPEngine) -> str:
+    return "OAuth2 bearer tokens" if engine.token_type == "bearer" else "User tokens"
+
+
+async def _known_author_id(
+    engine: CordMCPEngine, stored: StoredMessage | None, channel_id: Snowflake, message_id: Snowflake
+) -> int | None:
+    if stored is not None:
+        return stored.author_id
+    try:
+        return int((await engine.rest.fetch_message(channel_id, message_id)).author.id)
+    except ForbiddenError, RateLimitTooLongError:
+        # Discord rejects foreign messages itself, so an unreadable author must not block a write it would allow.
+        return None
 
 
 async def _index_and_serialize(engine: CordMCPEngine, msg: Message, guild_id: int | None) -> dict[str, Any]:
@@ -115,7 +134,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         effective_reply: bool = (
             engine.config.default_allow_replied_user_mention if mention_replied_user is None else mention_replied_user
         )
-        mentions_kw = build_safe_mentions(
+        mentions_kwargs = build_safe_mentions(
             allow_everyone=allow_everyone,
             allow_users=effective_users,
             allow_roles=allow_role_mentions,
@@ -143,10 +162,10 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
             tts=True if tts else msgspec.UNSET,
             reply=reply_sf if reply_sf is not None else msgspec.UNSET,
             reply_must_exist=fail_if_reply_not_exists if reply_sf is not None else msgspec.UNSET,
-            mentions_everyone=mentions_kw["mentions_everyone"],
-            user_mentions=mentions_kw["user_mentions"],
-            role_mentions=mentions_kw["role_mentions"],
-            mentions_reply=mentions_kw["mentions_reply"],
+            mentions_everyone=mentions_kwargs["mentions_everyone"],
+            user_mentions=mentions_kwargs["user_mentions"],
+            role_mentions=mentions_kwargs["role_mentions"],
+            mentions_reply=mentions_kwargs["mentions_reply"],
             flags=flags_arg,
         )
         return await _index_and_serialize(engine, created, guild_id)
@@ -192,7 +211,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         allow_role_mentions: bool | list[str] = False,
         mention_replied_user: bool | None = None,
     ) -> dict[str, Any]:
-        """Edit an existing message authored by the bot.
+        """Edit an existing message authored by the authenticated account.
 
         When editing a message that was originally sent with Components V2, Discord
         requires `MessageFlag.IS_COMPONENTS_V2` to remain set—pass `is_components_v2=True`
@@ -260,6 +279,22 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         guild_id = await engine.ensure_channel_access(cid)
 
         stored_existing = await engine.store.get_message(int(mid)) if engine.store.is_open else None
+        flags_only = (
+            suppress_embeds is not None
+            and content is None
+            and not clear_content
+            and embeds is None
+            and not clear_embeds
+            and components is None
+            and not clear_components
+            and attachments is None
+        )
+        if engine.token_type in ("user", "bearer") and not flags_only:
+            me = await engine.rest_account()
+            existing_author_id = await _known_author_id(engine, stored_existing, cid, mid) if me else None
+            if me is not None and existing_author_id is not None and existing_author_id != me.id:
+                msg = f"{_token_label(engine)} can only edit messages authored by the authenticated account."
+                raise ValueError(msg)
         existing_is_v2 = bool(
             stored_existing is not None and (stored_existing.flags & int(MessageFlag.IS_COMPONENTS_V2))
         )
@@ -284,19 +319,25 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         else:
             flags_arg = msgspec.UNSET
 
-        effective_users: bool | list[str] = (
-            engine.config.default_allow_user_mentions if allow_user_mentions is None else allow_user_mentions
-        )
-        effective_reply: bool = (
-            engine.config.default_allow_replied_user_mention if mention_replied_user is None else mention_replied_user
-        )
-        mentions_kw = build_safe_mentions(
-            allow_everyone=allow_everyone,
-            allow_users=effective_users,
-            allow_roles=allow_role_mentions,
-            reply_mention=effective_reply,
-        )
+        mentions_kwargs: dict[str, Any] = {}
+        if not flags_only:
+            effective_users: bool | list[str] = (
+                engine.config.default_allow_user_mentions if allow_user_mentions is None else allow_user_mentions
+            )
+            effective_reply: bool = (
+                engine.config.default_allow_replied_user_mention
+                if mention_replied_user is None
+                else mention_replied_user
+            )
+            mentions_kwargs = build_safe_mentions(
+                allow_everyone=allow_everyone,
+                allow_users=effective_users,
+                allow_roles=allow_role_mentions,
+                reply_mention=effective_reply,
+            )
 
+        # Only passed when needed, so REST clients predating the parameter keep working for other edits.
+        flags_only_kwargs: dict[str, Any] = {"omit_allowed_mentions": True} if flags_only else {}
         edited = await engine.rest.edit_message(
             cid,
             mid,
@@ -304,11 +345,9 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
             embeds=embeds_arg,
             components=components_arg,
             attachments=attachments_arg,
-            mentions_everyone=mentions_kw["mentions_everyone"],
-            user_mentions=mentions_kw["user_mentions"],
-            role_mentions=mentions_kw["role_mentions"],
-            mentions_reply=mentions_kw["mentions_reply"],
+            **mentions_kwargs,
             flags=flags_arg,
+            **flags_only_kwargs,
         )
         return await _index_and_serialize(engine, edited, guild_id)
 
@@ -472,7 +511,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
 
     @register_tool(server, title="End Poll", idempotent=True)
     async def end_poll(channel_id: str, message_id: str) -> dict[str, Any]:
-        """Immediately expire/finalize an active poll on a message authored by the bot."""
+        """Immediately expire/finalize an active poll on a message authored by the authenticated account."""
         engine = get_engine()
         engine.require_write()
 
@@ -480,12 +519,20 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         mid = parse_snowflake(message_id)
         guild_id = await engine.ensure_channel_access(cid)
 
+        if engine.token_type in ("user", "bearer"):
+            me = await engine.rest_account()
+            stored = await engine.store.get_message(int(mid)) if engine.store.is_open else None
+            author_id = await _known_author_id(engine, stored, cid, mid) if me else None
+            if me is not None and author_id is not None and author_id != me.id:
+                msg = f"{_token_label(engine)} can only end polls on messages authored by the authenticated account."
+                raise ValueError(msg)
+
         updated = await engine.rest.end_poll(cid, mid)
         return await _index_and_serialize(engine, updated, guild_id)
 
     @register_tool(server, title="Trigger Typing Indicator", read_only=False)
     async def trigger_typing(channel_id: str) -> dict[str, Any]:
-        """Trigger the bot's typing indicator in a channel (~10 seconds or until a message is sent)."""
+        """Trigger the authenticated account's typing indicator in a channel (~10 seconds or until a message is sent)."""
         engine = get_engine()
         engine.require_write()
 

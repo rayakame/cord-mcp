@@ -197,6 +197,11 @@ class ManualRateLimiter(BurstRateLimiter):
 
         await future
 
+    @typing.override
+    def close(self, exception: Exception | None = None) -> None:
+        super().close(exception)
+        self.reset_at = None
+
     def throttle(self, retry_after: float) -> None:
         """Perform the throttling rate limiter logic.
 
@@ -226,6 +231,7 @@ class ManualRateLimiter(BurstRateLimiter):
             self.throttle_task.cancel()
 
         loop = asyncio.get_running_loop()
+        self.reset_at = time.time() + retry_after
         self.throttle_task = loop.create_task(self.unlock_later(retry_after))
 
     async def unlock_later(self, retry_after: float) -> None:
@@ -248,13 +254,18 @@ class ManualRateLimiter(BurstRateLimiter):
         """
         _LOGGER.warning("you are being globally rate limited for %ss", retry_after)
 
-        self.reset_at = time.time() + retry_after
-        await asyncio.sleep(retry_after)
+        now = time.time()
+        # Requests were already admitted against the deadline throttle() published; a late start must not move it.
+        if self.reset_at is None:
+            self.reset_at = now + retry_after
+        await asyncio.sleep(max(self.reset_at - now, 0.0))
         self.reset_at = None
 
         while self.queue:
             next_future = self.queue.pop(0)
-            next_future.set_result(None)
+            # The waiter may have been cancelled while queued
+            if not next_future.done():
+                next_future.set_result(None)
         self.throttle_task = None
 
     def get_time_until_reset(self, now: float) -> float:

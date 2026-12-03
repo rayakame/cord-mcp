@@ -83,6 +83,10 @@ class RESTClient(traits.NetworkSettingsAware, abc.ABC):
         """
 
     @abc.abstractmethod
+    def set_token(self, token: str) -> None:
+        """Replace the authentication token used for following requests."""
+
+    @abc.abstractmethod
     async def close(self) -> None:
         """Close the client session."""
 
@@ -1577,6 +1581,7 @@ class RESTClient(traits.NetworkSettingsAware, abc.ABC):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: serde.UnsetOr[messages_.MessageFlag] = msgspec.UNSET,
+        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         """Edit an existing message in a given channel.
 
@@ -1686,6 +1691,10 @@ class RESTClient(traits.NetworkSettingsAware, abc.ABC):
             [`cord_mcp.discord.messages.MessageFlag.SUPPRESS_EMBEDS`][]. If you
             have [`cord_mcp.discord.permissions.Permissions.MANAGE_MESSAGES`][] permissions, you
             can use this call to suppress embeds on another user's message.
+        omit_allowed_mentions
+            If [`True`][], no `allowed_mentions` are sent, and `mentions_everyone`,
+            `mentions_reply`, `user_mentions` and `role_mentions` are ignored.
+            Pass it with `flags` alone to edit another user's message.
 
         Returns
         -------

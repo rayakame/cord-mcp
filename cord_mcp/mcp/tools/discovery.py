@@ -89,17 +89,18 @@ def register_discovery_tools(server: MCPServer[Any], get_engine: EngineGetter) -
 
     @register_tool(server, title="Get Bot & Runtime Status", read_only=True)
     async def get_bot_status() -> dict[str, Any]:
-        """Get Cord MCP runtime status, authenticated bot identity, Gateway intents, cache counts, and FTS5 store stats.
+        """Get Cord MCP runtime status, authenticated identity, token type, Gateway intents, cache counts, and FTS5 store stats.
 
         Returns:
-            JSON object with `mode`, `gateway_ready`, `bot_user`, `active_intents`,
-            `degraded_intents_warning`, `read_only`, `allowed_guilds`, `cache`, and `store`.
+            JSON object with `mode`, `token_type`, `token_rotated`, `gateway_ready`, `user`
+            (`bot_user` is a legacy alias), `active_intents`, `degraded_intents_warning`, `read_only`,
+            `allowed_guilds`, `cache`, and `store`.
         """
         return await get_engine().get_status()
 
     @register_tool(server, title="List Accessible Guilds", read_only=True)
     async def list_guilds() -> dict[str, Any]:
-        """List all Discord servers (guilds) accessible to the bot, including cached counts when available.
+        """List all Discord servers (guilds) accessible to the authenticated account, including cached counts when available.
 
         Returns:
             JSON object with `count` and `guilds` (each containing string `id`, `name`, `icon_url`,
@@ -270,16 +271,16 @@ def register_discovery_tools(server: MCPServer[Any], get_engine: EngineGetter) -
     async def get_effective_permissions(
         guild_id: str, user_id: str | None = None, channel_id: str | None = None
     ) -> dict[str, Any]:
-        """Compute effective Discord permissions for a member (or the bot itself) at guild or channel scope.
+        """Compute effective Discord permissions for a member (or the authenticated account) at guild or channel scope.
 
         Args:
             guild_id: Discord guild Snowflake ID as a string.
-            user_id: Target user Snowflake ID as a string. Omit (`None`) to inspect the bot's own permissions.
+            user_id: Target user Snowflake ID as a string. Omit (`None`) to inspect the authenticated account's own permissions.
             channel_id: Optional channel or thread Snowflake ID to evaluate channel overwrites and thread locks.
 
         Returns:
-            JSON object with `guild_id`, `user_id`, `is_bot_self`, `channel_id`, `scope`, and `permissions`
-            (`value`, `is_administrator`, `allowed` flag names).
+            JSON object with `guild_id`, `user_id`, `is_self` (`is_bot_self` is a legacy alias), `channel_id`,
+            `scope`, and `permissions` (`value`, `is_administrator`, `allowed` flag names).
         """
         engine = get_engine()
         gid = parse_snowflake(guild_id)
@@ -295,18 +296,24 @@ def register_discovery_tools(server: MCPServer[Any], get_engine: EngineGetter) -
                 raise ValueError(msg)
 
         perms = await engine.get_effective_permissions(gid, uid, channel_id=cid)
+        me = engine.me
+        if me is None and uid is not None:
+            with contextlib.suppress(Exception):
+                me = await engine.rest.fetch_my_user()
         resolved_uid: str | None
         if uid is not None:
             resolved_uid = str(int(uid))
-        elif engine.me is not None:
-            resolved_uid = str(int(engine.me.id))
+        elif me is not None:
+            resolved_uid = str(int(me.id))
         else:
             resolved_uid = None
 
+        is_self = uid is None or (me is not None and uid == me.id)
         return {
             "guild_id": str(int(gid)),
             "user_id": resolved_uid,
-            "is_bot_self": uid is None,
+            "is_self": is_self,
+            "is_bot_self": is_self,
             "channel_id": str(int(cid)) if cid is not None else None,
             "scope": "channel" if cid is not None else "guild",
             "permissions": serialize_permissions(perms),

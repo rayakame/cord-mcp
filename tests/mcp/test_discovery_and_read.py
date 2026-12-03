@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from http import HTTPStatus
 from typing import Any
 
+import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from cord_mcp.discord.errors import ForbiddenError, NotFoundError
+from cord_mcp.discord.errors import (
+    ClientHTTPResponseError,
+    ForbiddenError,
+    NotFoundError,
+    RateLimitTooLongError,
+    UnauthorizedError,
+)
+from cord_mcp.discord.internal import routes
 from cord_mcp.mcp.server import create_mcp_server
 from cord_mcp.runtime.engine import CordMCPEngine
 from tests.mcp.conftest import (
@@ -259,6 +268,11 @@ async def test_discovery_channel_details_permissions_roles_members_and_users(
     # 6. get_effective_permissions (bot self, specific user, owner, locked channel)
     bot_guild_perms = await call_tool_json(mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID)})
     assert bot_guild_perms["is_bot_self"] is True
+    assert bot_guild_perms["is_self"] is True
+    explicit_self = await call_tool_json(
+        mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID), "user_id": str(BOT_ID)}
+    )
+    assert explicit_self["is_self"] is True
     assert bot_guild_perms["user_id"] == str(BOT_ID)
     assert bot_guild_perms["scope"] == "guild"
     assert "MANAGE_CHANNELS" in bot_guild_perms["permissions"]["allowed"]
@@ -305,6 +319,37 @@ async def test_discovery_channel_details_permissions_roles_members_and_users(
     user_info = await call_tool_json(mcp_client, "get_user_info", {"user_id": str(SECOND_USER_ID)})
     assert user_info["id"] == str(SECOND_USER_ID)
     assert user_info["username"] == "thor"
+
+
+async def test_effective_permissions_resolve_the_account_before_reporting_is_self(
+    mcp_client: MCPTestClient, engine: CordMCPEngine, spec_rest_client: Any
+) -> None:
+    engine._me = None
+    spec_rest_client.fetch_my_user.reset_mock()
+
+    explicit_self = await call_tool_json(
+        mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID), "user_id": str(BOT_ID)}
+    )
+
+    assert explicit_self["is_self"] is True
+    assert explicit_self["is_bot_self"] is True
+    spec_rest_client.fetch_my_user.assert_awaited_once()
+
+
+async def test_effective_permissions_still_answer_when_the_account_cannot_be_resolved(
+    mcp_client: MCPTestClient, engine: CordMCPEngine, spec_rest_client: Any
+) -> None:
+    engine._me = None
+    spec_rest_client.fetch_my_user.side_effect = UnauthorizedError(
+        "https://discord.com/api/v10/users/@me", {}, b"", "401: Unauthorized"
+    )
+
+    explicit_self = await call_tool_json(
+        mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID), "user_id": str(BOT_ID)}
+    )
+
+    assert explicit_self["is_self"] is False
+    assert explicit_self["user_id"] == str(BOT_ID)
 
 
 async def test_discovery_presences_voice_states_assets_soundboard_and_widget(
@@ -599,3 +644,42 @@ async def test_search_messages_bm25_filters_auto_backfill_and_store_stats(
     assert ch_stats_by_id[str(CH_TEXT_ID)]["fully_backfilled"] is True
     assert ch_stats_by_id[str(CH_TEXT_ID)]["channel_name"] == "general"
     assert engine.store.is_open
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            RateLimitTooLongError(
+                route=routes.GET_CHANNEL_MESSAGE.compile(channel=CH_TEXT_ID, message=999),
+                is_global=False,
+                retry_after=620.0,
+                max_retry_after=300.0,
+                reset_at=0.0,
+                limit=None,
+                period=None,
+            ),
+            "Discord's rate limits would delay this request by 620s in total, more than the 300s",
+        ),
+        (
+            ClientHTTPResponseError(
+                "https://discord.com/api/v10/channels/1/messages/999",
+                HTTPStatus.TOO_MANY_REQUESTS,
+                CIMultiDictProxy(CIMultiDict({"Retry-After": "12"})),
+                b"",
+            ),
+            "Discord 429 Too Many Requests",
+        ),
+    ],
+)
+async def test_rate_limit_errors_are_explained(
+    mcp_client: MCPTestClient, spec_rest_client: Any, error: Exception, expected: str
+) -> None:
+    spec_rest_client.fetch_message.side_effect = error
+
+    result = await mcp_client.call_tool("get_message", {"channel_id": str(CH_TEXT_ID), "message_id": "999"})
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert expected in text
+    assert "rate limit" in text.lower()

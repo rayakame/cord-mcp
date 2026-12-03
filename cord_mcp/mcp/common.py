@@ -48,14 +48,14 @@ def format_discord_exception(exc: BaseException) -> str:
         msg_part = getattr(exc, "message", None) or str(exc)
         return (
             f"Discord 403 Forbidden{code_part}: {msg_part}. "
-            "Check the bot's role hierarchy and effective channel/guild permissions."
+            "Check the authenticated account's role hierarchy and effective channel/guild permissions."
         )
     if isinstance(exc, discord_errors.NotFoundError):
         code_part = f" (Discord code {exc.code})" if getattr(exc, "code", None) else ""
         msg_part = getattr(exc, "message", None) or str(exc)
         return f"Discord 404 Not Found{code_part}: {msg_part}."
     if isinstance(exc, discord_errors.UnauthorizedError):
-        return f"Discord 401 Unauthorized: {getattr(exc, 'message', None) or exc}. Verify the bot token."
+        return f"Discord 401 Unauthorized: {getattr(exc, 'message', None) or exc}. Verify the token and its type (bot/user/bearer)."
     if isinstance(exc, discord_errors.BadRequestError):
         code_part = f" (Discord code {exc.code})" if getattr(exc, "code", None) else ""
         errors_detail = getattr(exc, "errors", None)
@@ -63,7 +63,18 @@ def format_discord_exception(exc: BaseException) -> str:
         msg_part = getattr(exc, "message", None) or str(exc)
         return f"Discord 400 Bad Request{code_part}: {msg_part}.{extra}"
     if isinstance(exc, discord_errors.RateLimitTooLongError):
-        return f"Discord rate limit retry is too long ({exc.retry_after:.1f}s) on route {exc.route}."
+        # retry_after can be the sum of several used-up bucket waits, not one delay Discord asked for.
+        return (
+            f"Discord's rate limits would delay this request by {exc.retry_after:.0f}s in total, more than the "
+            f"{exc.max_retry_after:.0f}s this server waits (route {exc.route}). Try again later."
+        )
+    if isinstance(exc, discord_errors.HTTPResponseError) and int(exc.status) == 429:
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        wait_hint = f" Retry after {retry_after}s." if retry_after else ""
+        return (
+            f"Discord 429 Too Many Requests: Discord rate limited this request.{wait_hint} "
+            "Wait before retrying; repeated rate limits can get the token blocked temporarily."
+        )
     if isinstance(exc, discord_errors.HTTPResponseError):
         return f"Discord HTTP {exc.status} error: {getattr(exc, 'message', None) or exc}"
     if isinstance(exc, discord_errors.HikariError):

@@ -9,11 +9,12 @@ import inspect
 import logging
 from collections.abc import AsyncIterable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Self, cast
 
 import msgspec
 
-from cord_mcp.config import CordMCPConfig
+from cord_mcp.config import ConnectionMode, CordMCPConfig
 from cord_mcp.discord import serde
 from cord_mcp.discord.api.cache import Cache
 from cord_mcp.discord.api.rest import RESTClient
@@ -26,7 +27,14 @@ from cord_mcp.discord.channels import (
     PermissibleGuildChannel,
     PermissionOverwrite,
 )
-from cord_mcp.discord.errors import ForbiddenError, GatewayServerClosedConnectionError, NotFoundError, ShardCloseCode
+from cord_mcp.discord.errors import (
+    ForbiddenError,
+    GatewayServerClosedConnectionError,
+    NotFoundError,
+    RateLimitTooLongError,
+    ShardCloseCode,
+    UnauthorizedError,
+)
 from cord_mcp.discord.events.channel_events import (
     GuildChannelCreateEvent,
     GuildChannelUpdateEvent,
@@ -48,6 +56,7 @@ from cord_mcp.discord.events.reaction_events import (
 )
 from cord_mcp.discord.events.shard_events import ShardReadyEvent
 from cord_mcp.discord.guilds import GatewayGuild, Guild, Member, PartialGuild, RESTGuild, Role
+from cord_mcp.discord.impl.client_properties import set_data_dir
 from cord_mcp.discord.impl.gateway_bot import GatewayBot
 from cord_mcp.discord.impl.rest import RESTApp, RESTClientImpl
 from cord_mcp.discord.intents import Intents
@@ -66,6 +75,17 @@ from cord_mcp.runtime.converters import (
 from cord_mcp.runtime.serializers import serialize_user
 from cord_mcp.store.message_store import MessageStore
 from cord_mcp.store.models import StoredMessage
+from cord_mcp.token import (
+    DEFAULT_PROBE_BUDGET,
+    ResolvedTokenType,
+    TokenResolutionError,
+    TokenTypeSetting,
+    confirm_user_token,
+    detection_disabled,
+    fallback_token_type,
+    open_detected_client,
+    resolve_token_type,
+)
 
 __all__ = ["BackfillMode", "BackfillReport", "CordMCPEngine", "DisallowedIntentsError", "parse_intent_candidates"]
 
@@ -81,6 +101,36 @@ _BACKFILLABLE_CHANNEL_TYPES: frozenset[int] = frozenset(
         int(ChannelType.GUILD_STAGE),
     }
 )
+
+_REPROBE_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+_REPROBE_INTERVAL: float = 300.0
+
+# set_data_dir has no getter and its only callers go through the claims below, so the newest live claim is in effect.
+_data_dir_claims: list[tuple[object, Path]] = []
+
+type DataDirClaim = object
+
+
+def claim_client_data_dir(db_path: Path | str) -> DataDirClaim | None:
+    """Keep user-token client state (`installation_id`) next to `db_path` until the claim is released.
+
+    Returns `None` for `:memory:` databases, which keep the XDG default.
+    """
+    if not isinstance(db_path, Path):
+        return None
+    claim: DataDirClaim = object()
+    _data_dir_claims.append((claim, db_path.parent))
+    set_data_dir(db_path.parent)
+    return claim
+
+
+def release_client_data_dir(claim: DataDirClaim | None) -> None:
+    """Undo `claim_client_data_dir`; the newest claim still held, or the XDG default, takes effect."""
+    for index, (owner, _) in enumerate(_data_dir_claims):
+        if owner is claim:
+            del _data_dir_claims[index]
+            set_data_dir(_data_dir_claims[-1][1] if _data_dir_claims else None)
+            return
 
 
 class DisallowedIntentsError(GatewayServerClosedConnectionError):
@@ -167,6 +217,34 @@ def _is_disallowed_intents_error(exc: BaseException) -> bool:
     return "disallowed intent" in str(exc).lower()
 
 
+def _is_authentication_failure(exc: BaseException) -> bool:
+    if isinstance(exc, UnauthorizedError):
+        return True
+    return (
+        isinstance(exc, GatewayServerClosedConnectionError)
+        and exc.code is not None
+        and int(exc.code) == ShardCloseCode.AUTHENTICATION_FAILED
+    )
+
+
+def _as_token_type(value: object) -> ResolvedTokenType | None:
+    if not isinstance(value, str):
+        return None
+    match value.lower():
+        case "bot":
+            return "bot"
+        case "user":
+            return "user"
+        case "bearer":
+            return "bearer"
+        case _:
+            return None
+
+
+def _reprobe_delay(attempt: int) -> float:
+    return _REPROBE_DELAYS[attempt] if attempt < len(_REPROBE_DELAYS) else _REPROBE_INTERVAL
+
+
 def _intent_names(intents: Intents) -> list[str]:
     return [flag.name for flag in Intents if flag and flag.name is not None and (intents & flag) == flag]
 
@@ -214,21 +292,31 @@ class CordMCPEngine:
         "_active_intents",
         "_bot",
         "_config",
+        "_data_dir_claim",
         "_degraded_intents_warning",
         "_gateway_ready",
         "_injected_bot",
         "_injected_rest",
         "_lifecycle_lock",
         "_me",
+        "_mode",
         "_owns_bot",
         "_owns_rest",
         "_owns_store",
+        "_reprobe_task",
         "_rest_app",
         "_rest_client",
+        "_rest_me",
+        "_retired_rest",
         "_started",
+        "_started_injected_rest",
         "_store",
         "_subscribed_bot",
         "_subscriptions",
+        "_token",
+        "_token_refresh_bot",
+        "_token_type",
+        "_token_type_error",
     )
 
     def __init__(
@@ -240,6 +328,9 @@ class CordMCPEngine:
         gateway_bot: GatewayBot | None = None,
     ) -> None:
         self._config = config
+        # Survives restarts, so a token Discord rotated keeps being used instead of the configured one.
+        self._token = config.token
+        self._data_dir_claim: DataDirClaim | None = None
         self._store = store if store is not None else MessageStore(config.db_path)
         self._owns_store = store is None
 
@@ -247,6 +338,9 @@ class CordMCPEngine:
         self._rest_client: RESTClient | None = rest_client
         self._rest_app: RESTApp | None = None
         self._owns_rest = False
+        self._started_injected_rest = False
+        self._retired_rest: list[tuple[RESTApp, RESTClientImpl]] = []
+        self._reprobe_task: asyncio.Task[None] | None = None
 
         self._injected_bot = gateway_bot is not None
         self._bot: GatewayBot | None = gateway_bot
@@ -256,6 +350,10 @@ class CordMCPEngine:
             self._rest_client = self._bot.rest
 
         self._me: OwnUser | None = None
+        self._rest_me: OwnUser | None = None
+        self._mode: ConnectionMode = config.mode
+        self._token_type: ResolvedTokenType | None = None
+        self._token_type_error: TokenResolutionError | None = None
         self._gateway_ready = False
         self._active_intents: Intents | None = (
             getattr(gateway_bot, "intents", None) if gateway_bot is not None else None
@@ -264,6 +362,7 @@ class CordMCPEngine:
         self._started = False
         self._lifecycle_lock = asyncio.Lock()
         self._subscribed_bot: GatewayBot | None = None
+        self._token_refresh_bot: GatewayBot | None = None
         self._subscriptions: list[tuple[type[Any], Callable[[Any], Coroutine[Any, Any, None]]]] = []
 
     # ------------------------------------------------------------------
@@ -312,6 +411,20 @@ class CordMCPEngine:
                 return bot_me
         return None
 
+    async def rest_account(self) -> OwnUser | None:
+        """Return the account REST requests act as, or `None` while Discord rate-limits looking it up."""
+        if self._rest_me is not None:
+            return self._rest_me
+        # A separately injected REST client may belong to another account than the Gateway session.
+        shares_session = self._bot is None or self._rest_client is getattr(self._bot, "rest", None)
+        if shares_session and self.me is not None:
+            return self.me
+        try:
+            self._rest_me = await self.rest.fetch_my_user()
+        except RateLimitTooLongError:
+            return None
+        return self._rest_me
+
     @property
     def is_gateway_ready(self) -> bool:
         """Return `True` if a Gateway shard has completed `READY`."""
@@ -329,6 +442,16 @@ class CordMCPEngine:
         return self._active_intents
 
     @property
+    def token_type(self) -> ResolvedTokenType | None:
+        """Resolved token type (`bot`, `user`, or `bearer`) after startup."""
+        return self._token_type
+
+    @property
+    def mode(self) -> ConnectionMode:
+        """Effective connection mode; bearer tokens fall back to `rest`."""
+        return self._mode
+
+    @property
     def degraded_intents_warning(self) -> str | None:
         """Human-readable warning if `"auto"` intent negotiation degraded due to missing privileged intents."""
         return self._degraded_intents_warning
@@ -344,9 +467,22 @@ class CordMCPEngine:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.close()
 
+    def _hikari_token_type(self) -> TokenType:
+        return TokenType((self._token_type or "bot").title())
+
     def _create_gateway_bot(self, intents: Intents) -> GatewayBot:
+        safe = self._config.uses_safe_rate_limits(self._token_type or self._config.token_type)
         return GatewayBot(
-            self._config.token, intents=intents, logs=None, banner=None, suppress_optimization_warning=True
+            self._token,
+            token_type=self._hikari_token_type(),
+            allowed_guild_ids=self._config.allowed_guild_ids,
+            intents=intents,
+            logs=None,
+            banner=None,
+            suppress_optimization_warning=True,
+            auto_chunk_members=self._token_type != "user",
+            max_rate_limit=900.0 if safe else 300.0,
+            user_safe_defaults=safe,
         )
 
     async def start(self) -> None:
@@ -356,15 +492,29 @@ class CordMCPEngine:
                 return
 
             try:
+                self._claim_data_dir()
                 if not self._store.is_open:
                     await self._store.open()
 
-                if self._config.mode == "gateway":
+                detect = self._resolve_token_type()
+                self._check_injected_clients()
+                self._start_injected_rest()
+                if self._token_type == "bearer" and self._mode == "gateway":
+                    logger.warning("OAuth2 bearer tokens cannot use the Gateway; falling back to REST mode")
+                    self._mode = "rest"
+
+                fetched_me = False
+                if self._mode == "gateway":
                     if self._injected_bot and self._bot is not None:
                         self._register_gateway_listeners(self._bot)
                         self._active_intents = getattr(self._bot, "intents", self._active_intents)
+                        if self._token_type == "user":
+                            self._active_intents = Intents.ALL
                         if not self._injected_rest and getattr(self._bot, "rest", None) is not None:
                             self._rest_client = self._bot.rest
+                        self._apply_safe_pacing()
+                        if self._token_type == "user":
+                            self._wire_token_refresh(self._bot)
                         if not getattr(self._bot, "is_alive", True) and hasattr(self._bot, "start"):
                             start_res = self._bot.start()
                             if inspect.isawaitable(start_res):
@@ -374,55 +524,266 @@ class CordMCPEngine:
                                     await start_res
                         await self._sync_existing_cache_to_store()
                     else:
-                        await self._start_negotiated_gateway()
+                        self._apply_safe_pacing()
+                        await self._start_owned_gateway(detect=detect)
                 else:
                     # REST-only mode
                     if self._bot is not None:
                         self._register_gateway_listeners(self._bot)
                         await self._sync_existing_cache_to_store()
                     if self._rest_client is None:
-                        rest_app = RESTApp()
-                        await rest_app.start()
-                        self._rest_app = rest_app
-                        self._owns_rest = True
-                        client: RESTClientImpl = rest_app.acquire(self._config.token, TokenType.BOT)
-                        client.start()
-                        self._rest_client = client
+                        await self._open_owned_rest(detect=detect)
+                        fetched_me = True
+                    else:
+                        self._apply_safe_pacing()
 
-                if self.me is None and self._rest_client is not None:
+                if not fetched_me and self.me is None and self._rest_client is not None:
                     with contextlib.suppress(Exception):
-                        fetched_me = self._rest_client.fetch_my_user()
-                        if inspect.isawaitable(fetched_me):
-                            self._me = await fetched_me
+                        fetched_me_res = self._rest_client.fetch_my_user()
+                        if inspect.isawaitable(fetched_me_res):
+                            self._me = await fetched_me_res
 
+                # Only an owned client can be swapped; Gateway sessions fail loudly on a wrong type instead.
+                if self._owns_rest and self._token_type_error is not None and not self._token_type_error.rejected:
+                    self._reprobe_task = asyncio.create_task(self._reprobe_token_type())
                 self._started = True
             except BaseException:
                 await self._cleanup_resources()
                 raise
 
+    def _probe_budget(self) -> float:
+        startup_timeout = self._config.startup_sync_timeout
+        if startup_timeout <= 0:
+            return DEFAULT_PROBE_BUDGET
+        return min(DEFAULT_PROBE_BUDGET, startup_timeout * 0.8)
+
+    def _injected_token_types(self) -> list[tuple[str, ResolvedTokenType]]:
+        known: list[tuple[str, ResolvedTokenType]] = []
+        if self._injected_bot and self._bot is not None:
+            bot_type = _as_token_type(getattr(self._bot, "token_type", None))
+            if bot_type is not None:
+                known.append(("GatewayBot", bot_type))
+        if self._injected_rest and self._rest_client is not None:
+            rest_type = _as_token_type(self._rest_client.token_type)
+            if rest_type is not None:
+                known.append((type(self._rest_client).__name__, rest_type))
+        return known
+
+    def _resolve_token_type(self) -> bool:
+        configured = self._config.token_type
+        if configured != "auto":
+            self._token_type = configured
+            return False
+        injected = self._injected_token_types()
+        if injected:
+            self._token_type = injected[0][1]
+            return False
+        self._token_type = fallback_token_type(self._token)
+        return not detection_disabled()
+
+    def _check_injected_clients(self) -> None:
+        injected = self._injected_token_types()
+        if len(injected) == 2 and injected[0][1] != injected[1][1]:
+            msg = (
+                f"The injected GatewayBot was created for a {injected[0][1]} token and the injected "
+                f"{injected[1][0]} for a {injected[1][1]} token; create both for the same token type."
+            )
+            raise ValueError(msg)
+        resolved = self._token_type or fallback_token_type(self._token)
+        for name, token_type in injected:
+            if token_type != resolved:
+                msg = (
+                    f"The injected {name} was created for a {token_type} token, but the token type is {resolved}. "
+                    f"Create it with token_type={resolved.title()!r}."
+                )
+                raise ValueError(msg)
+
+    def _start_injected_rest(self) -> None:
+        # Only a client passed as rest_client; an injected bot starts and closes its own REST client.
+        if self._bot is not None and self._rest_client is getattr(self._bot, "rest", None):
+            return
+        if self._injected_rest and isinstance(self._rest_client, RESTClientImpl) and not self._rest_client.is_alive:
+            self._rest_client.start()
+            self._started_injected_rest = True
+
+    def _apply_safe_pacing(self) -> None:
+        if isinstance(self._rest_client, RESTClientImpl) and self._config.uses_safe_rate_limits(
+            self._token_type or "bot"
+        ):
+            self._rest_client.apply_safe_defaults()
+
+    async def _open_rest_client(self, token_type: ResolvedTokenType) -> tuple[RESTApp, RESTClientImpl]:
+        safe = self._config.uses_safe_rate_limits(token_type)
+        rest_app = RESTApp(max_rate_limit=900.0 if safe else 300.0, user_safe_defaults=safe)
+        await rest_app.start()
+        try:
+            client = rest_app.acquire(self._token, TokenType(token_type.title()))
+            client.start()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await rest_app.close()
+            raise
+        return rest_app, client
+
+    async def _open_owned_rest(self, *, detect: bool) -> None:
+        configured: TokenTypeSetting = "auto" if detect else self._token_type or "bot"
+        detected = await open_detected_client(
+            self._token, configured, self._open_rest_client, budget=self._probe_budget()
+        )
+        self._rest_app, self._rest_client, self._owns_rest = detected.rest_app, detected.client, True
+        self._token_type = detected.token_type
+        self._me = detected.user
+        if detected.unconfirmed is not None:
+            self._token_type_error = detected.unconfirmed
+            logger.warning(
+                "could not confirm the token type, assuming %s: %s", detected.token_type, detected.unconfirmed
+            )
+
+    async def _reprobe_token_type(self) -> None:
+        attempt = 0
+        while True:
+            await asyncio.sleep(_reprobe_delay(attempt))
+            attempt += 1
+            try:
+                resolved = await resolve_token_type(
+                    self._token, self._config.token_type, budget=self._probe_budget(), max_retries=0
+                )
+            except TokenResolutionError as exc:
+                if exc.rejected:
+                    self._token_type_error = exc
+                    logger.warning("stopped detecting the token type: %s", exc)
+                    return
+                logger.info("token type still unknown, next try in %.0fs: %s", _reprobe_delay(attempt), exc)
+                continue
+
+            if resolved != self._token_type:
+                try:
+                    await self._switch_rest_client(resolved)
+                except Exception:
+                    logger.exception(
+                        "could not switch the REST client to a %s token, next try in %.0fs",
+                        resolved,
+                        _reprobe_delay(attempt),
+                    )
+                    continue
+            elif self._me is None and self._rest_client is not None:
+                with contextlib.suppress(Exception):
+                    self._me = await self._rest_client.fetch_my_user()
+            self._token_type_error = None
+            return
+
+    async def _switch_rest_client(self, token_type: ResolvedTokenType) -> None:
+        rest_app, client = await self._open_rest_client(token_type)
+        if self._rest_app is not None and isinstance(self._rest_client, RESTClientImpl):
+            # Callers may still hold the old client mid-request, so it stays open until the engine closes.
+            self._retired_rest.append((self._rest_app, self._rest_client))
+        previous_type = self._token_type
+        self._rest_app, self._rest_client = rest_app, client
+        self._token_type = token_type
+        logger.warning(
+            "Discord accepted the token as a %s token after startup; REST requests now authenticate as %s "
+            "instead of %s. Pass --token-type %s to skip detection.",
+            token_type,
+            token_type,
+            previous_type,
+            token_type,
+        )
+        self._me = None
+        self._rest_me = None
+        with contextlib.suppress(Exception):
+            self._me = await client.fetch_my_user()
+
+    def _claim_data_dir(self) -> None:
+        if self._data_dir_claim is None:
+            self._data_dir_claim = claim_client_data_dir(self._config.db_path)
+
+    def _release_data_dir(self) -> None:
+        claim, self._data_dir_claim = self._data_dir_claim, None
+        release_client_data_dir(claim)
+
+    async def _start_bot(self, bot: GatewayBot) -> None:
+        try:
+            if self._config.startup_sync_timeout > 0:
+                await asyncio.wait_for(bot.start(), timeout=self._config.startup_sync_timeout)
+            else:
+                await bot.start()
+        except BaseException:
+            self._unregister_gateway_listeners()
+            with contextlib.suppress(Exception):
+                if getattr(bot, "is_alive", False):
+                    await bot.close()
+                else:
+                    bot_rest = getattr(bot, "rest", None)
+                    if isinstance(bot_rest, RESTClientImpl) and bot_rest.is_alive:
+                        await bot_rest.close()
+            raise
+
+    def _on_token_rotated(self, token: str) -> None:
+        # The bot already updated its own REST client; an injected one is the caller's and may hold another account.
+        self._token = token
+
+    def _wire_token_refresh(self, bot: GatewayBot) -> None:
+        if self._token_refresh_bot is not bot:
+            self._unwire_token_refresh()
+        bot.add_token_refresh_listener(self._on_token_rotated)
+        self._token_refresh_bot = bot
+        current = getattr(bot, "token", None)
+        if (
+            self._injected_bot
+            and getattr(bot, "is_alive", False)
+            and isinstance(current, str)
+            and current != self._token
+        ):
+            self._on_token_rotated(current)
+
+    def _unwire_token_refresh(self) -> None:
+        bot, self._token_refresh_bot = self._token_refresh_bot, None
+        if bot is not None:
+            with contextlib.suppress(Exception):
+                bot.remove_token_refresh_listener(self._on_token_rotated)
+
+    async def _start_owned_gateway(self, *, detect: bool) -> None:
+        if self._token_type == "user":
+            await self._start_user_gateway()
+            return
+        try:
+            await self._start_negotiated_gateway()
+        except Exception as exc:
+            if not detect or not _is_authentication_failure(exc):
+                raise
+            await confirm_user_token(self._token, exc, budget=self._probe_budget())
+            logger.warning(
+                "Discord rejected the token as a bot token and accepted it as a user token; starting a user "
+                "session. Pass --token-type user to skip the bot attempt."
+            )
+            self._token_type = "user"
+            self._apply_safe_pacing()
+            await self._start_user_gateway()
+
+    async def _start_user_gateway(self) -> None:
+        bot = self._create_gateway_bot(Intents.ALL)
+        self._wire_token_refresh(bot)
+        self._register_gateway_listeners(bot)
+        await self._start_bot(bot)
+
+        self._bot = bot
+        self._owns_bot = True
+        self._active_intents = Intents.ALL
+        if not self._injected_rest:
+            self._rest_client = bot.rest
+        await self._sync_existing_cache_to_store()
+
     async def _start_negotiated_gateway(self) -> None:
         candidates = parse_intent_candidates(self._config.intents)
         initial_intents = candidates[0]
-        timeout_secs = self._config.startup_sync_timeout
 
         for idx, candidate in enumerate(candidates):
             bot = self._create_gateway_bot(candidate)
+            self._wire_token_refresh(bot)
             self._register_gateway_listeners(bot)
             try:
-                if timeout_secs > 0:
-                    await asyncio.wait_for(bot.start(), timeout=timeout_secs)
-                else:
-                    await bot.start()
+                await self._start_bot(bot)
             except BaseException as exc:
-                self._unregister_gateway_listeners()
-                with contextlib.suppress(Exception):
-                    if getattr(bot, "is_alive", False):
-                        await bot.close()
-                    else:
-                        bot_rest = getattr(bot, "rest", None)
-                        if isinstance(bot_rest, RESTClientImpl) and bot_rest.is_alive:
-                            await bot_rest.close()
-
                 if isinstance(exc, Exception) and _is_disallowed_intents_error(exc) and idx + 1 < len(candidates):
                     next_candidate = candidates[idx + 1]
                     dropped = initial_intents & ~next_candidate
@@ -446,7 +807,18 @@ class CordMCPEngine:
             return
 
     async def _cleanup_resources(self) -> None:
+        if self._reprobe_task is not None:
+            reprobe_task, self._reprobe_task = self._reprobe_task, None
+            reprobe_task.cancel()
+            await asyncio.wait({reprobe_task})
+
         self._unregister_gateway_listeners()
+        self._unwire_token_refresh()
+
+        if self._started_injected_rest and isinstance(self._rest_client, RESTClientImpl):
+            with contextlib.suppress(Exception):
+                await self._rest_client.close()
+            self._started_injected_rest = False
 
         if self._owns_bot and self._bot is not None:
             with contextlib.suppress(Exception):
@@ -468,10 +840,23 @@ class CordMCPEngine:
             self._rest_app = None
             self._owns_rest = False
 
+        for retired_app, retired_client in self._retired_rest:
+            with contextlib.suppress(Exception):
+                await retired_client.close()
+            with contextlib.suppress(Exception):
+                await retired_app.close()
+        self._retired_rest.clear()
+
         if self._owns_store and self._store.is_open:
             await self._store.close()
 
         self._gateway_ready = False
+        self._me = None
+        self._rest_me = None
+        self._release_data_dir()
+        self._mode = self._config.mode
+        self._token_type = None
+        self._token_type_error = None
         self._started = False
 
     async def close(self) -> None:
@@ -565,6 +950,8 @@ class CordMCPEngine:
     async def _on_shard_ready(self, event: ShardReadyEvent) -> None:
         self._me = event.my_user
         self._gateway_ready = True
+        if self._token_type == "user":
+            await self._sync_existing_cache_to_store()
 
     async def _on_guild_available(self, event: GuildAvailableEvent | GuildJoinEvent) -> None:
         if not self._config.auto_index_gateway or not self._store.is_open:
@@ -828,9 +1215,12 @@ class CordMCPEngine:
         )
 
         return {
-            "mode": self._config.mode,
+            "mode": self._mode,
+            "token_type": self._token_type,
+            "token_rotated": self._token != self._config.token,
             "gateway_ready": self.is_gateway_ready,
             "bot_user": serialize_user(me_user) if me_user is not None else None,
+            "user": serialize_user(me_user) if me_user is not None else None,
             "active_intents": active_intent_list,
             "degraded_intents_warning": self._degraded_intents_warning,
             "read_only": self._config.read_only,

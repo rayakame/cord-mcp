@@ -26,10 +26,12 @@ from unittest import mock
 
 import pytest
 
-from cord_mcp.discord import channels, errors, guilds, intents, presences
+from cord_mcp.discord import channels, errors, guilds, intents, presences, snowflakes
 from cord_mcp.discord.api import event_factory as event_factory_
-from cord_mcp.discord.events import guild_events
+from cord_mcp.discord.events import guild_events, shard_events
+from cord_mcp.discord.impl import cache as cache_impl
 from cord_mcp.discord.impl import config, event_manager
+from cord_mcp.discord.impl import event_factory as event_factory_impl
 from cord_mcp.discord.internal import time
 from tests.discord import hikari_test_helpers
 
@@ -105,6 +107,184 @@ class TestEventManagerImpl:
         event_factory.deserialize_ready_event.assert_called_once_with(shard, payload)
         event_manager_impl.dispatch.assert_called_once_with(event)
 
+    def test_on_ready_caches_ready_guilds(self, event_manager_impl, shard, event_factory, deserialize_gateway_guild):
+        guild = mock.Mock(id=1)
+        deserialize_gateway_guild.return_value = mock.Mock(
+            guild=guild,
+            channels={},
+            emojis={},
+            stickers={},
+            soundboard_sounds={},
+            roles={},
+            members={},
+            presences={},
+            voice_states={},
+            threads={},
+        )
+        event_factory.deserialize_ready_event.return_value = mock.Mock(my_user=mock.Mock())
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": {}}]})
+
+        event_manager_impl._cache.update_guild.assert_called_once_with(guild)
+
+    def test_on_ready_survives_broken_guild(self, event_manager_impl, shard, event_factory, deserialize_gateway_guild):
+        deserialize_gateway_guild.side_effect = ValueError("bad guild")
+        event = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_ready_event.return_value = event
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": {}}]})
+
+        event_manager_impl.dispatch.assert_called_once_with(event)
+        event_manager_impl._cache.update_me.assert_called_once_with(event.my_user)
+
+    def test_on_ready_updates_me_and_caches_guilds_before_dispatch(
+        self, event_manager_impl, shard, event_factory, deserialize_gateway_guild
+    ):
+        order = []
+        event = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_ready_event.return_value = event
+        event_manager_impl._cache.update_me.side_effect = lambda *_: order.append("update_me")
+        event_manager_impl._cache.update_guild.side_effect = lambda *_: order.append("update_guild")
+        event_manager_impl.dispatch.side_effect = lambda *_: order.append("dispatch")
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": []}]})
+
+        assert order == ["update_me", "update_guild", "dispatch"]
+        event_manager_impl.dispatch.assert_called_once_with(event)
+
+    def test_on_ready_dispatches_when_caching_guilds_fails(self, event_manager_impl, shard, event_factory, caplog):
+        event = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_ready_event.return_value = event
+        event_manager_impl._cache_ready_guilds = mock.Mock(side_effect=RuntimeError("boom"))
+
+        with caplog.at_level("ERROR", logger="cord_mcp.discord.event_manager"):
+            event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": []}]})
+
+        event_manager_impl._cache.update_me.assert_called_once_with(event.my_user)
+        event_manager_impl.dispatch.assert_called_once_with(event)
+        assert "failed to cache guilds from READY" in caplog.text
+
+    def test_on_ready_keeps_caching_after_a_guild_fails_to_cache(
+        self, event_manager_impl, shard, event_factory, deserialize_gateway_guild
+    ):
+        event = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_ready_event.return_value = event
+        first = mock.MagicMock(guild=mock.Mock(id=1))
+        second = mock.MagicMock(guild=mock.Mock(id=2))
+        deserialize_gateway_guild.side_effect = [first, second]
+        event_manager_impl._cache.update_guild.side_effect = [RuntimeError("boom"), None]
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": []}, {"id": "2", "roles": []}]})
+
+        assert event_manager_impl._cache.update_guild.call_args_list == [
+            mock.call(first.guild),
+            mock.call(second.guild),
+        ]
+        event_manager_impl._cache.clear_roles_for_guild.assert_called_once_with(2)
+        event_manager_impl.dispatch.assert_called_once_with(event)
+
+    def test_on_ready_skips_unavailable_guilds(
+        self, event_manager_impl, shard, event_factory, deserialize_gateway_guild
+    ):
+        event_factory.deserialize_ready_event.return_value = mock.Mock(my_user=mock.Mock())
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "unavailable": True}]})
+
+        deserialize_gateway_guild.assert_not_called()
+        event_manager_impl._cache.update_guild.assert_not_called()
+
+    @pytest.mark.parametrize("only_my_member", [True, False])
+    @pytest.mark.parametrize(
+        "disabled",
+        [
+            config.CacheComponents.NONE,
+            config.CacheComponents.GUILDS,
+            config.CacheComponents.EMOJIS,
+            config.CacheComponents.GUILD_STICKERS,
+            config.CacheComponents.GUILD_SOUNDBOARD_SOUNDS,
+            config.CacheComponents.MEMBERS,
+            config.CacheComponents.PRESENCES,
+            config.CacheComponents.VOICE_STATES,
+            config.CacheComponents.GUILD_THREADS,
+        ],
+    )
+    def test_on_ready_caches_guilds_like_guild_create(
+        self, event_factory, shard, deserialize_gateway_guild, only_my_member, disabled
+    ):
+        def make_manager():
+            settings = config.CacheSettings(components=config.CacheComponents.ALL & ~disabled)
+            settings.only_my_member = only_my_member
+            manager = hikari_test_helpers.mock_class_namespace(event_manager.EventManagerImpl, slots_=False)(
+                event_factory, intents.Intents.NONE, cache=mock.Mock(settings=settings)
+            )
+            manager.dispatch = mock.Mock()
+            manager._enabled_for_event = mock.Mock(return_value=False)
+            return manager
+
+        shard.get_user_id.return_value = 1
+        gateway_guild = deserialize_gateway_guild.return_value
+        gateway_guild.guild.id = 99
+        gateway_guild.channels = {1: "channel1", 2: "channel2"}
+        gateway_guild.emojis = {1: "emoji1"}
+        gateway_guild.stickers = {1: "sticker1"}
+        gateway_guild.soundboard_sounds = {1: "sound1"}
+        gateway_guild.roles = {1: "role1"}
+        gateway_guild.members = {1: "member1", 2: "member2"}
+        gateway_guild.presences = {1: "presence1"}
+        gateway_guild.voice_states = {1: "voice1"}
+        gateway_guild.threads = {1: "thread1"}
+        guild_payload = {"id": "99", "roles": []}
+        event_factory.deserialize_ready_event.return_value = mock.Mock(my_user=mock.Mock())
+        ready_manager = make_manager()
+        create_manager = make_manager()
+
+        ready_manager.on_ready(shard, {"guilds": [guild_payload]})
+        create_manager.on_guild_create(shard, guild_payload)
+
+        ready_calls = [call for call in ready_manager._cache.mock_calls if call[0] != "update_me"]
+        assert ready_calls == create_manager._cache.mock_calls
+        assert ready_calls
+
+    @pytest.mark.parametrize(
+        ("field", "clear"),
+        [
+            ("channels", "clear_guild_channels_for_guild"),
+            ("threads", "clear_threads_for_guild"),
+            ("voice_states", "clear_voice_states_for_guild"),
+        ],
+    )
+    @pytest.mark.parametrize("source", ["READY", "GUILD_CREATE event", "GUILD_CREATE cache only"])
+    @pytest.mark.parametrize("present", [True, False])
+    def test_complete_guild_collections_are_cleared_when_sent_empty(
+        self, event_manager_impl, shard, event_factory, deserialize_gateway_guild, field, clear, source, present
+    ):
+        gateway_guild = mock.Mock(
+            guild=mock.Mock(id=1),
+            channels=None,
+            emojis={},
+            stickers={},
+            soundboard_sounds={},
+            roles={},
+            members=None,
+            presences=None,
+            voice_states=None,
+            threads=None,
+        )
+        setattr(gateway_guild, field, {} if present else None)
+        deserialize_gateway_guild.return_value = gateway_guild
+        event_factory.deserialize_ready_event.return_value = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_guild_available_event.return_value = gateway_guild
+        event_manager_impl._intents = intents.Intents.NONE
+        event_manager_impl._enabled_for_event = mock.Mock(return_value=source == "GUILD_CREATE event")
+        guild_payload = {"id": "1", "roles": [], "unavailable": False}
+
+        if source == "READY":
+            event_manager_impl.on_ready(shard, {"guilds": [guild_payload]})
+        else:
+            event_manager_impl.on_guild_create(shard, guild_payload)
+
+        assert getattr(event_manager_impl._cache, clear).call_args_list == ([mock.call(1)] if present else [])
+
     def test_on_ready_stateless(self, stateless_event_manager_impl, shard, event_factory):
         payload = {}
 
@@ -131,7 +311,7 @@ class TestEventManagerImpl:
         event_manager_impl.dispatch.assert_not_called()
 
     def test_on_channel_create_stateful(self, event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
         event = mock.Mock(channel=mock.Mock(channels.GuildChannel))
 
         event_factory.deserialize_guild_channel_create_event.return_value = event
@@ -142,8 +322,34 @@ class TestEventManagerImpl:
         event_factory.deserialize_guild_channel_create_event.assert_called_once_with(shard, payload)
         event_manager_impl.dispatch.assert_called_once_with(event)
 
+    def test_on_channel_create_ignores_private_channels(self, event_manager_impl, shard, event_factory):
+        payload = {"id": 123, "type": channels.ChannelType.DM}
+
+        event_manager_impl.on_channel_create(shard, payload)
+
+        event_factory.deserialize_guild_channel_create_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
+        payload["type"] = channels.ChannelType.GROUP_DM
+        event_manager_impl.on_channel_create(shard, payload)
+
+        event_factory.deserialize_guild_channel_create_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
+    def test_on_channel_update_ignores_private_channels(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_channel_update(shard, {"id": 123, "type": channels.ChannelType.DM})
+
+        event_factory.deserialize_guild_channel_update_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
+    def test_on_channel_delete_ignores_private_channels(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_channel_delete(shard, {"id": 123, "type": channels.ChannelType.DM})
+
+        event_factory.deserialize_guild_channel_delete_event.assert_not_called()
+        event_manager_impl.dispatch.assert_not_called()
+
     def test_on_channel_create_stateless(self, stateless_event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
 
         stateless_event_manager_impl.on_channel_create(shard, payload)
 
@@ -153,7 +359,7 @@ class TestEventManagerImpl:
         )
 
     def test_on_channel_update_stateful(self, event_manager_impl, shard, event_factory):
-        payload = {"id": 123}
+        payload = {"id": 123, "guild_id": 1}
         old_channel = object()
         event = mock.Mock(channel=mock.Mock(channels.GuildChannel))
 
@@ -170,7 +376,7 @@ class TestEventManagerImpl:
         event_manager_impl.dispatch.assert_called_once_with(event)
 
     def test_on_channel_update_stateless(self, stateless_event_manager_impl, shard, event_factory):
-        payload = {"id": 123}
+        payload = {"id": 123, "guild_id": 1}
 
         stateless_event_manager_impl.on_channel_update(shard, payload)
 
@@ -180,7 +386,7 @@ class TestEventManagerImpl:
         )
 
     def test_on_channel_delete_stateful(self, event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
         event = mock.Mock(channel=mock.Mock(id=123))
 
         event_factory.deserialize_guild_channel_delete_event.return_value = event
@@ -192,7 +398,7 @@ class TestEventManagerImpl:
         event_manager_impl.dispatch.assert_called_once_with(event)
 
     def test_on_channel_delete_stateless(self, stateless_event_manager_impl, shard, event_factory):
-        payload = {}
+        payload = {"id": 123, "guild_id": 1}
 
         stateless_event_manager_impl.on_channel_delete(shard, payload)
 
@@ -1425,6 +1631,16 @@ class TestEventManagerImpl:
         event_factory.deserialize_message_reaction_remove_emoji_event.assert_called_once_with(shard, payload)
         event_manager_impl.dispatch.assert_called_once_with(event)
 
+    def test_on_presence_update_without_guild_id(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_presence_update(shard, {"user": {"id": "1"}})
+
+        event_factory.deserialize_presence_update_event.assert_not_called()
+
+    def test_on_voice_state_update_without_guild_id(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_voice_state_update(shard, {"user_id": "1"})
+
+        event_factory.deserialize_voice_state_update_event.assert_not_called()
+
     def test_on_presence_update_stateful_update(self, event_manager_impl, shard, event_factory):
         payload = {"user": {"id": 123}, "guild_id": 456}
         old_presence = object()
@@ -1968,3 +2184,175 @@ class TestEventManagerImpl:
         stateless_event_manager_impl.dispatch.assert_called_once_with(
             event_factory.deserialize_soundboard_sounds_update_event.return_value
         )
+
+
+def _user_ready_guild(guild_id: int, user_id: int) -> dict[str, object]:
+    return {
+        "id": str(guild_id),
+        "name": f"Guild {guild_id}",
+        "icon": None,
+        "splash": None,
+        "discovery_splash": None,
+        "banner": None,
+        "description": None,
+        "owner_id": "1",
+        "afk_channel_id": None,
+        "afk_timeout": 300,
+        "verification_level": 1,
+        "default_message_notifications": 1,
+        "explicit_content_filter": 2,
+        "mfa_level": 0,
+        "nsfw_level": 0,
+        "premium_tier": 1,
+        "premium_subscription_count": 3,
+        "premium_progress_bar_enabled": False,
+        "preferred_locale": "en-US",
+        "features": ["COMMUNITY", "NEWS"],
+        "application_id": None,
+        "system_channel_id": str(guild_id * 10),
+        "system_channel_flags": 0,
+        "rules_channel_id": None,
+        "public_updates_channel_id": None,
+        "vanity_url_code": None,
+        "max_members": 500000,
+        "max_video_channel_users": 25,
+        "joined_at": "2021-06-01T12:00:00.000000+00:00",
+        "large": False,
+        "lazy": True,
+        "member_count": 1234,
+        "roles": [
+            {
+                "id": str(guild_id),
+                "name": "@everyone",
+                "color": 0,
+                "hoist": False,
+                "position": 0,
+                "permissions": "1071698660929",
+                "managed": False,
+                "mentionable": False,
+                "flags": 0,
+            },
+            {
+                "id": str(guild_id + 1),
+                "name": "Moderator",
+                "color": 3447003,
+                "hoist": True,
+                "position": 1,
+                "permissions": "8",
+                "managed": False,
+                "mentionable": True,
+                "flags": 0,
+            },
+        ],
+        "emojis": [
+            {
+                "id": str(guild_id + 2),
+                "name": "wave",
+                "roles": [],
+                "require_colons": True,
+                "managed": False,
+                "animated": False,
+                "available": True,
+            }
+        ],
+        "stickers": [],
+        "channels": [
+            {
+                "id": str(guild_id * 10 + 1),
+                "type": 4,
+                "name": "Text Channels",
+                "position": 0,
+                "permission_overwrites": [],
+            },
+            {
+                "id": str(guild_id * 10),
+                "type": 0,
+                "name": "general",
+                "position": 0,
+                "parent_id": str(guild_id * 10 + 1),
+                "topic": None,
+                "nsfw": False,
+                "rate_limit_per_user": 0,
+                "last_message_id": "1300000000000000000",
+                "permission_overwrites": [],
+            },
+        ],
+        "threads": [],
+        "members": [
+            {
+                "user": {
+                    "id": str(user_id),
+                    "username": "me",
+                    "discriminator": "0",
+                    "avatar": None,
+                    "global_name": "Me",
+                },
+                "roles": [str(guild_id + 1)],
+                "joined_at": "2021-06-01T12:00:00.000000+00:00",
+                "deaf": False,
+                "mute": False,
+                "flags": 0,
+            }
+        ],
+        "presences": [],
+        "voice_states": [],
+        "stage_instances": [],
+        "guild_scheduled_events": [],
+        "soundboard_sounds": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_user_ready_guilds_are_cached_before_listeners_run():
+    cache = cache_impl.CacheImpl(config.CacheSettings())
+    manager = event_manager.EventManagerImpl(
+        event_factory_impl.EventFactoryImpl(), intents.Intents.ALL, cache=cache, auto_chunk_members=False
+    )
+    shard = mock.Mock(id=0)
+    shard.get_user_id.return_value = snowflakes.Snowflake(42)
+    seen = []
+
+    async def on_ready(event: shard_events.ShardReadyEvent) -> None:
+        seen.append((event.my_user.id, sorted(cache.get_guilds_view()), len(cache.get_guild_channels_view())))
+
+    manager.subscribe(shard_events.ShardReadyEvent, on_ready)
+    payload = {
+        "v": 9,
+        "user": {
+            "id": "42",
+            "username": "me",
+            "discriminator": "0",
+            "global_name": "Me",
+            "avatar": None,
+            "mfa_enabled": False,
+            "verified": True,
+            "email": None,
+            "flags": 0,
+            "premium_type": 0,
+        },
+        "session_id": "session",
+        "session_type": "normal",
+        "resume_gateway_url": "wss://gateway-us-east1-b.discord.gg",
+        "guilds": [_user_ready_guild(100, 42), _user_ready_guild(200, 42), {"id": "300", "unavailable": True}],
+        "private_channels": [],
+        "relationships": [],
+        "user_settings": {"status": "dnd"},
+        "user_guild_settings": {"entries": [], "partial": False, "version": 0},
+        "read_state": {"entries": [], "partial": False, "version": 0},
+        "sessions": [],
+        "country_code": "DE",
+        "geo_ordered_rtc_regions": ["frankfurt"],
+    }
+
+    manager.consume_raw_event("READY", shard, payload)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert seen == [(42, [100, 200], 4)]
+    assert cache.get_me().id == 42
+    assert cache.get_guild(100).name == "Guild 100"
+    assert cache.get_guild(300) is None
+    assert cache.get_guild_channel(1000).name == "general"
+    assert cache.get_role(101).name == "Moderator"
+    assert cache.get_emoji(102).name == "wave"
+    assert sorted(cache.get_member(200, 42).role_ids) == [200, 201]

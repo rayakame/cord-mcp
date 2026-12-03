@@ -26,6 +26,7 @@ import contextlib
 import copy
 import datetime
 import http
+import inspect
 import re
 import typing
 from unittest import mock
@@ -64,7 +65,7 @@ from cord_mcp.discord import (
 )
 from cord_mcp.discord import messages as message_models
 from cord_mcp.discord.api import rest as rest_api
-from cord_mcp.discord.impl import config, rate_limits, rest, special_endpoints
+from cord_mcp.discord.impl import buckets, config, rate_limits, rest, special_endpoints
 from cord_mcp.discord.internal import data_binding, deprecation, mentions, net, routes, time
 from tests.discord import hikari_test_helpers
 
@@ -118,8 +119,13 @@ class TestRESTApp:
             cache=None,
             executor=rest_app._executor,
             http_settings=rest_app._http_settings,
+            max_concurrent_requests=None,
+            max_rate_limit=float("inf"),
+            max_rate_limit_explicit=True,
             max_retries=0,
+            min_request_interval=None,
             proxy_settings=rest_app._proxy_settings,
+            user_safe_defaults=None,
             dumps=rest_app._dumps,
             loads=rest_app._loads,
             token="token",
@@ -144,8 +150,13 @@ class TestRESTApp:
             cache=None,
             executor=rest_app._executor,
             http_settings=rest_app._http_settings,
+            max_concurrent_requests=None,
+            max_rate_limit=float("inf"),
+            max_rate_limit_explicit=True,
             max_retries=0,
+            min_request_interval=None,
             proxy_settings=rest_app._proxy_settings,
+            user_safe_defaults=None,
             dumps=rest_app._dumps,
             loads=rest_app._loads,
             token="token",
@@ -188,6 +199,7 @@ def rest_client(rest_client_class, mock_cache):
         bucket_manager=mock.Mock(
             acquire_bucket=mock.Mock(return_value=hikari_test_helpers.AsyncContextManagerMock()),
             acquire_authentication=mock.AsyncMock(),
+            acquire_global=mock.AsyncMock(),
         ),
         client_session=mock.Mock(request=ClientSessionRequestMock()),
     )
@@ -386,6 +398,48 @@ class CopyingClientSessionRequestMock(ClientSessionRequestMock):
         return super().__call__(*args, **kwargs)
 
 
+class TestParseRetryAfter:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("1.5", 1.5),
+            ("0", 0.0),
+            ("-1", None),
+            ("-0.5", None),
+            ("nan", None),
+            ("inf", None),
+            ("", None),
+            (None, None),
+            ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+            (10**400, None),
+        ],
+    )
+    def test_parse_retry_after(self, raw, expected):
+        assert rest._parse_retry_after(raw) == expected
+
+
+class TestIsUsedUpBucket:
+    @pytest.mark.parametrize(
+        ("headers", "expected"),
+        [
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "0", "X-RateLimit-Bucket": "abc"}, True),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "0"}, True),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "-1"}, True),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "1"}, False),
+            ({"X-RateLimit-Scope": "user"}, False),
+            ({"X-RateLimit-Scope": "shared", "X-RateLimit-Remaining": "0"}, False),
+            ({"X-RateLimit-Scope": "global", "X-RateLimit-Remaining": "0"}, False),
+            ({"X-RateLimit-Remaining": "0"}, False),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "abc"}, False),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "abc", "X-RateLimit-Bucket": "abc"}, False),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "0.0"}, False),
+            ({"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": ""}, False),
+        ],
+    )
+    def test_is_used_up_bucket(self, headers, expected):
+        assert rest._is_used_up_bucket(headers) is expected
+
+
 class TestStringifyHttpMessage:
     def test_when_body_is_str(self, rest_client):
         headers = {"HEADER1": "value1", "HEADER2": "value2", "Authorization": "this will never see the light of day"}
@@ -402,6 +456,11 @@ class TestStringifyHttpMessage:
         assert returned == (
             "    HEADER1: value1\n    HEADER2: value2\n    Authorization: **REDACTED TOKEN**\n\n    hello :)"
         )
+
+    def test_when_body_is_not_utf8(self, rest_client):
+        returned = rest._stringify_http_message({}, b"\xffok")
+
+        assert returned == "\n\n    \ufffdok"
 
 
 class TestTransformEmojiToUrlFormat:
@@ -534,8 +593,48 @@ class TestSerializeRecurrenceRule:
         assert "count" not in result
 
 
+# Pre-existing on main: the abstract follow_channel has no `reason`.
+_KNOWN_SIGNATURE_DRIFT = frozenset({"follow_channel"})
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        name
+        for name, _ in inspect.getmembers(rest_api.RESTClient, predicate=inspect.isfunction)
+        if not name.startswith("_") and name not in _KNOWN_SIGNATURE_DRIFT
+    ),
+)
+def test_impl_parameters_match_abstract_api(name):
+    abstract = inspect.signature(getattr(rest_api.RESTClient, name)).parameters
+    implemented = inspect.signature(getattr(rest.RESTClientImpl, name)).parameters
+
+    assert list(implemented) == list(abstract)
+
+
 @pytest.mark.usefixtures("serde_spy")
 class TestRESTClientImpl:
+    @pytest.mark.parametrize("token_type", ["Bot", "User"])
+    def test_bucket_key_is_shared_by_tokens_of_one_account(self, token_type):
+        def client(token):
+            return rest.RESTClientImpl(
+                cache=None,
+                executor=None,
+                http_settings=config.HTTPSettings(),
+                proxy_settings=config.ProxySettings(),
+                token=token,
+                token_type=token_type,
+                rest_url=None,
+            )
+
+        account = base64.b64encode(b"111111111111111111").decode()
+        other = base64.b64encode(b"222222222222222222").decode()
+
+        old, rotated = client(f"{account}.AAAAAA.old"), client(f"{account}.BBBBBB.rotated")
+
+        assert old._bucket_auth_key == rotated._bucket_auth_key
+        assert client(f"{other}.AAAAAA.old")._bucket_auth_key != old._bucket_auth_key
+
     def test__init__when_token_is_None_sets_token_to_None(self):
         obj = rest.RESTClientImpl(
             cache=None,
@@ -563,6 +662,49 @@ class TestRESTClientImpl:
         )
         assert obj._token == "Type some_token"
         assert obj._token_type == "Type"
+
+    def test__init__when_token_type_is_USER_sends_raw_token(self):
+        obj = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=float("inf"),
+            proxy_settings=mock.Mock(),
+            token="some_token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+        )
+        assert obj._token == "some_token"
+        assert obj._token_type is applications.TokenType.USER
+        assert obj._max_concurrent_requests == 2
+        assert obj._min_request_interval == 0.1
+
+        obj = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=float("inf"),
+            proxy_settings=mock.Mock(),
+            token="some_token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+            user_safe_defaults=False,
+        )
+        assert obj._max_concurrent_requests is None
+        assert obj._min_request_interval is None
+
+        bearer = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=float("inf"),
+            proxy_settings=mock.Mock(),
+            token="some_token",
+            token_type="bearer",
+            rest_url=None,
+            executor=None,
+        )
+        assert bearer._max_concurrent_requests == 2
+        assert bearer._min_request_interval == 0.1
 
     def test__init__when_token_provided_as_string_without_type(self):
         with pytest.raises(ValueError, match="Token type required when a str is passed for `token`"):
@@ -1542,6 +1684,7 @@ class TestRESTClientImpl:
                 mentions_reply=None,
                 user_mentions=None,
                 role_mentions=None,
+                include_allowed_mentions=True,
                 edit=True,
             )
 
@@ -1642,6 +1785,7 @@ class TestRESTClientImpl:
                 mentions_reply=None,
                 user_mentions=None,
                 role_mentions=None,
+                include_allowed_mentions=True,
                 edit=True,
             )
 
@@ -1966,6 +2110,11 @@ class TestRESTClientImplAsync:
         mock_stack = mock.AsyncMock()
         mock_stack.__aenter__ = mock_stack
 
+        async def enter_async_context(context_manager):
+            return await context_manager.__aenter__()
+
+        mock_stack.enter_async_context.side_effect = enter_async_context
+
         with mock.patch.object(contextlib, "AsyncExitStack", return_value=mock_stack) as exit_stack:
             with pytest.raises(exit_exception):
                 await rest_client._request(route, form_builder=mock_form)
@@ -2005,6 +2154,365 @@ class TestRESTClientImplAsync:
         route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
         rest_client._client_session.request.side_effect = exit_exception
         rest_client._token = "token"
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "token"
+
+    async def test_user_clients_get_distinct_bucket_keys(self):
+        def _client(token: str):
+            return rest.RESTClientImpl(
+                cache=None,
+                http_settings=mock.Mock(),
+                max_rate_limit=float("inf"),
+                proxy_settings=mock.Mock(),
+                token=token,
+                token_type="user",
+                rest_url=None,
+                executor=None,
+            )
+
+        first = _client("first-token")
+        second = _client("second-token")
+
+        assert first._bucket_auth_key != second._bucket_auth_key
+        first._token_type = applications.TokenType.BOT
+        second._token_type = applications.TokenType.BOT
+        assert first._bucket_auth_key != second._bucket_auth_key
+
+    async def test_apply_safe_defaults_keeps_explicit_max_rate_limit(self):
+        client = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=10.0,
+            proxy_settings=mock.Mock(),
+            token="token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+        )
+
+        client.apply_safe_defaults()
+
+        assert client._bucket_manager.max_rate_limit == 10.0
+
+    async def test_pace_request_rechecks_after_late_wakeup(self, rest_client, monkeypatch):
+        route = routes.Route("GET", "/something").compile()
+        rest_client._min_request_interval = 0.05
+        rest_client._last_request_at = 100.0
+        sleep = mock.AsyncMock()
+        loop = mock.Mock(time=mock.Mock(side_effect=[100.0, 100.06]))
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+
+        await rest_client._pace_request(route)
+
+        sleep.assert_awaited_once()
+        assert rest_client._last_request_at == 100.06
+        assert rest_client._bucket_manager.acquire_global.await_args_list == [mock.call(route), mock.call(route)]
+
+    async def test_pace_request_without_interval_only_waits_for_pause(self, rest_client):
+        route = routes.Route("GET", "/something").compile()
+        rest_client._min_request_interval = None
+
+        await rest_client._pace_request(route)
+
+        rest_client._bucket_manager.acquire_global.assert_awaited_once_with(route)
+        assert rest_client._last_request_at == 0.0
+
+    async def test_apply_safe_defaults_after_start_keeps_concurrency_disabled(self, rest_client):
+        rest_client._max_concurrent_requests = -1
+        rest_client._request_semaphore = None
+
+        rest_client.apply_safe_defaults()
+
+        assert rest_client._request_semaphore is None
+
+    async def test_apply_safe_defaults_after_start_creates_semaphore(self, rest_client):
+        rest_client._max_concurrent_requests = None
+        rest_client._request_semaphore = None
+
+        rest_client.apply_safe_defaults()
+
+        assert isinstance(rest_client._request_semaphore, asyncio.Semaphore)
+
+    async def test_apply_safe_defaults_raises_max_rate_limit_of_existing_buckets(self):
+        client = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            proxy_settings=mock.Mock(),
+            token="token",
+            token_type="user",
+            user_safe_defaults=False,
+            rest_url=None,
+            executor=None,
+        )
+        client._bucket_manager._gc_task = mock.Mock()
+        route = routes.Route("GET", "/something/{channel}").compile(channel=1)
+        bucket = client._bucket_manager.acquire_bucket(route, "auth")
+        assert isinstance(bucket, buckets.RESTBucket)
+        assert bucket._max_rate_limit == 300.0
+
+        client.apply_safe_defaults()
+
+        assert bucket._max_rate_limit == 900.0
+
+    async def test_apply_safe_defaults_leaves_shared_manager_alone(self):
+        manager = buckets.RESTBucketManager(300.0)
+        client = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=None,
+            proxy_settings=mock.Mock(),
+            token="token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+            bucket_manager=manager,
+            bucket_manager_owner=False,
+        )
+
+        client.apply_safe_defaults()
+
+        assert manager.max_rate_limit == 300.0
+
+    async def test_start_creates_semaphore_when_limited(self, rest_client):
+        rest_client._close_event = None
+        rest_client._max_concurrent_requests = 2
+        rest_client._client_session = mock.Mock()
+        rest_client._client_session_owner = False
+        rest_client._bucket_manager = mock.Mock()
+        rest_client._bucket_manager_owner = False
+
+        rest_client.start()
+
+        assert isinstance(rest_client._request_semaphore, asyncio.Semaphore)
+        await rest_client.close()
+
+    async def test__request_slot_paces_requests(self, rest_client, monkeypatch):
+        rest_client._min_request_interval = 0.05
+        rest_client._last_request_at = 100.0
+        sleep = mock.AsyncMock()
+        loop = mock.Mock(time=mock.Mock(side_effect=[100.0, 100.06]))
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+
+        async with rest_client._request_slot(routes.Route("GET", "/something").compile()) as session:
+            assert session is rest_client._client_session
+
+        sleep.assert_awaited_once()
+        assert sleep.await_args.args[0] == pytest.approx(0.05)
+        assert rest_client._last_request_at == 100.06
+
+    async def test__request_slot_raises_when_closed_while_waiting(self, rest_client):
+        rest_client._request_semaphore = semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+
+        async def enter() -> None:
+            async with rest_client._request_slot(routes.Route("GET", "/something").compile()):
+                pytest.fail("entered the slot of a closed client")
+
+        waiting = asyncio.create_task(enter())
+        await asyncio.sleep(0)
+        rest_client._close_event = None
+        rest_client._client_session = None
+        semaphore.release()
+
+        with pytest.raises(errors.ComponentStateConflictError):
+            await waiting
+        assert not semaphore.locked()
+
+    async def test__request_slot_limits_concurrency(self, rest_client):
+        rest_client._request_semaphore = asyncio.Semaphore(1)
+        active = 0
+        peak = 0
+
+        async def worker() -> None:
+            nonlocal active, peak
+            async with rest_client._request_slot(routes.Route("GET", "/something").compile()):
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.01)
+                active -= 1
+
+        await asyncio.gather(worker(), worker(), worker())
+
+        assert peak == 1
+
+    async def test_update_token_updates_internal_headers(self, rest_client):
+        rest_client._token_type = applications.TokenType.BOT
+        rest_client.set_token("fresh")
+        assert rest_client._token == "Bot fresh"
+
+        rest_client._token_type = applications.TokenType.USER
+        rest_client.set_token("fresh")
+        assert rest_client._token == "fresh"
+
+    @hikari_test_helpers.timeout()
+    async def test_request_retries_after_rate_limit(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.NO_CONTENT
+            reason = "no content"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            async def read(self) -> bytes:
+                return b""
+
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.return_value = StubResponse()
+        rest_client._parse_ratelimits = mock.AsyncMock(side_effect=[0.0, None])
+        rest_client._max_retries = 2
+
+        assert await rest_client._request(route) is None
+        assert rest_client._parse_ratelimits.await_count == 2
+
+    @hikari_test_helpers.timeout()
+    async def test_request_raises_after_too_many_rate_limits(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.TOO_MANY_REQUESTS
+            reason = "too many requests"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            async def read(self) -> bytes:
+                return b"{}"
+
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.return_value = StubResponse()
+        rest_client._parse_ratelimits = mock.AsyncMock(return_value=0.0)
+        rest_client._max_retries = 1
+
+        with pytest.raises(errors.HTTPResponseError):
+            await rest_client._request(route)
+
+    @pytest.mark.parametrize("semaphore", [None, 1])
+    async def test_request_does_not_resubmit_after_body_timeout(self, rest_client, semaphore):
+        class StubResponse:
+            status = http.HTTPStatus.OK
+            reason = "ok"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            async def read(self) -> bytes:
+                raise TimeoutError
+
+        route = routes.Route("POST", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.return_value = StubResponse()
+        rest_client._parse_ratelimits = mock.AsyncMock(return_value=None)
+        rest_client._max_retries = 2
+        rest_client._request_semaphore = None if semaphore is None else asyncio.Semaphore(semaphore)
+
+        with pytest.raises(TimeoutError):
+            await rest_client._request(route)
+
+        assert rest_client._client_session.request.call_count == 1
+
+    @hikari_test_helpers.timeout()
+    async def test_request_counts_rate_limit_and_server_error_retries_separately(self, rest_client):
+        class StubResponse:
+            reason = "reason"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            async def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = [StubResponse(status) for status in (500, 500, 429, 429, 200)]
+        rest_client._parse_ratelimits = mock.AsyncMock(side_effect=[None, None, 0.0, 0.0, None])
+        rest_client._max_retries = 2
+
+        with mock.patch.object(asyncio, "sleep"):
+            assert await rest_client._request(route) == {"ok": True}
+
+        assert rest_client._client_session.request.call_count == 5
+
+    @hikari_test_helpers.timeout()
+    async def test_request_reads_client_token_at_dispatch(self, rest_client, exit_exception):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._token_type = applications.TokenType.BOT
+        rest_client.set_token("old")
+        rest_client._client_session.request.side_effect = exit_exception
+
+        async def rotate(*args: object) -> None:
+            rest_client.set_token("new")
+
+        rest_client._bucket_manager.acquire_global.side_effect = rotate
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "Bot new"
+
+    @hikari_test_helpers.timeout()
+    async def test_request_keeps_bucket_key_across_token_rotation(self, rest_client, exit_exception):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token_type = applications.TokenType.BOT
+        rest_client._bucket_auth_key = "token:original"
+
+        for token in ("first", "second"):
+            rest_client.set_token(token)
+            with pytest.raises(exit_exception):
+                await rest_client._request(route)
+
+        assert rest_client._bucket_manager.acquire_bucket.call_args_list == [mock.call(route, "token:original")] * 2
+
+    @hikari_test_helpers.timeout()
+    async def test_request_when_user_token_sets_browser_headers(
+        self, rest_client, exit_exception, monkeypatch, tmp_path
+    ):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token = "token"
+        rest_client._token_type = applications.TokenType.USER
+        monkeypatch.setenv("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", "1")
+        monkeypatch.setattr(rest.client_properties_impl, "_cached", None)
+        monkeypatch.setattr(rest.client_properties_impl, "_data_dir", tmp_path)
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert "Chrome/" in kwargs["headers"][rest._USER_AGENT_HEADER]
+        assert kwargs["headers"]["X-Super-Properties"]
+        assert kwargs["headers"]["X-Discord-Locale"] == "en-US"
+        assert kwargs["headers"]["X-Installation-ID"]
+        assert kwargs["headers"]["Sec-CH-UA"].startswith('"Chromium"')
+        assert kwargs["headers"]["Sec-CH-UA-Platform"] == '"Windows"'
+
+    @hikari_test_helpers.timeout()
+    async def test_request_sends_bot_prefix_for_bot_tokens(self, rest_client, exit_exception):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token_type = applications.TokenType.BOT
+        rest_client.set_token("token")
+
+        with pytest.raises(exit_exception):
+            await rest_client._request(route)
+
+        _, kwargs = rest_client._client_session.request.call_args_list[0]
+        assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "Bot token"
+
+    @hikari_test_helpers.timeout()
+    async def test_request_sends_raw_token_for_user_tokens(self, rest_client, exit_exception, monkeypatch, tmp_path):
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.side_effect = exit_exception
+        rest_client._token_type = applications.TokenType.USER
+        rest_client.set_token("token")
+        monkeypatch.setattr(rest.client_properties_impl, "_cached", None)
+        monkeypatch.setattr(rest.client_properties_impl, "_data_dir", tmp_path)
 
         with pytest.raises(exit_exception):
             await rest_client._request(route)
@@ -2228,6 +2736,51 @@ class TestRESTClientImplAsync:
             reset_at=12123123.2,
         )
 
+    async def test__parse_ratelimits_marks_a_route_that_unexpectedly_has_a_bucket(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.OK
+            headers = {
+                rest._X_RATELIMIT_BUCKET_HEADER: "bucket_header",
+                rest._X_RATELIMIT_LIMIT_HEADER: "5",
+                rest._X_RATELIMIT_REMAINING_HEADER: "4",
+                rest._X_RATELIMIT_RESET_AFTER_HEADER: "1",
+                rest._X_RATELIMIT_RESET_HEADER: "12123123.2",
+            }
+
+        route = routes.Route("GET", "/something/{channel}/somewhere", has_ratelimits=False)
+
+        await rest_client._parse_ratelimits(route.compile(channel=123), "auth", StubResponse())
+
+        assert route.has_ratelimits is True
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            (rest._X_RATELIMIT_REMAINING_HEADER, "0.0"),
+            (rest._X_RATELIMIT_LIMIT_HEADER, "five"),
+            (rest._X_RATELIMIT_RESET_HEADER, "inf"),
+            (rest._X_RATELIMIT_RESET_AFTER_HEADER, "nan"),
+            (rest._X_RATELIMIT_RESET_AFTER_HEADER, "-1"),
+        ],
+    )
+    async def test__parse_ratelimits_ignores_malformed_bucket_headers(self, rest_client, name, value):
+        class StubResponse:
+            status = http.HTTPStatus.OK
+            headers = {
+                rest._X_RATELIMIT_BUCKET_HEADER: "bucket_header",
+                rest._X_RATELIMIT_LIMIT_HEADER: "5",
+                rest._X_RATELIMIT_REMAINING_HEADER: "4",
+                rest._X_RATELIMIT_RESET_AFTER_HEADER: "1",
+                rest._X_RATELIMIT_RESET_HEADER: "12123123.2",
+                name: value,
+            }
+
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+
+        assert await rest_client._parse_ratelimits(route, "auth", StubResponse()) is None
+
+        rest_client._bucket_manager.update_rate_limits.assert_not_called()
+
     async def test__parse_ratelimits_when_not_ratelimited(self, rest_client):
         class StubResponse:
             status = http.HTTPStatus.OK
@@ -2269,6 +2822,66 @@ class TestRESTClientImplAsync:
         with pytest.raises(errors.HTTPResponseError):
             await rest_client._parse_ratelimits(route, "auth", StubResponse())
 
+        rest_client._bucket_manager.throttle.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("content_type", "body"), [("text/html", "error code: 1015"), (rest._APPLICATION_JSON, '{"message": "no"}')]
+    )
+    async def test__parse_ratelimits_when_cloudflare_429_pauses_all_requests(self, rest_client, content_type, body):
+        class StubResponse:
+            status = http.HTTPStatus.TOO_MANY_REQUESTS
+            headers = {"Retry-After": "7"}
+            real_url = "https://some.url"
+
+            def __init__(self) -> None:
+                self.content_type = content_type
+
+            async def read(self):
+                return body
+
+        rest_client._bucket_manager.max_rate_limit = 300
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+
+        with pytest.raises(errors.HTTPResponseError) as exc_info:
+            await rest_client._parse_ratelimits(route, "auth", StubResponse())
+
+        assert exc_info.value.status == http.HTTPStatus.TOO_MANY_REQUESTS
+        rest_client._bucket_manager.throttle.assert_called_once_with(7.0)
+
+    @pytest.mark.parametrize("retry_after", ["-3", "0", "soon"])
+    async def test__parse_ratelimits_when_cloudflare_429_has_unusable_retry_after(self, rest_client, retry_after):
+        class StubResponse:
+            status = http.HTTPStatus.TOO_MANY_REQUESTS
+            content_type = "text/html"
+            headers = {"Retry-After": retry_after}
+            real_url = "https://some.url"
+
+            async def read(self):
+                return "error code: 1015"
+
+        rest_client._bucket_manager.max_rate_limit = 300
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+
+        with pytest.raises(errors.HTTPResponseError):
+            await rest_client._parse_ratelimits(route, "auth", StubResponse())
+
+        rest_client._bucket_manager.throttle.assert_not_called()
+
+    async def test__parse_ratelimits_when_user_scope_without_bucket_waits_retry_after(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.TOO_MANY_REQUESTS
+            content_type = rest._APPLICATION_JSON
+            headers = {rest._X_RATELIMIT_SCOPE_HEADER: "user", rest._X_RATELIMIT_REMAINING_HEADER: "0"}
+            real_url = "https://some.url"
+
+            async def read(self):
+                return '{"retry_after": 1.5, "global": false}'
+
+        rest_client._bucket_manager.max_rate_limit = 300
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+
+        assert await rest_client._parse_ratelimits(route, "auth", StubResponse()) == 1.5
+
     async def test__parse_ratelimits_when_global_ratelimit(self, rest_client):
         class StubResponse:
             status = http.HTTPStatus.TOO_MANY_REQUESTS
@@ -2284,18 +2897,46 @@ class TestRESTClientImplAsync:
 
         rest_client._bucket_manager.throttle.assert_called_once_with(2.0)
 
-    async def test__parse_ratelimits_when_remaining_header_under_or_equal_to_0(self, rest_client):
+    @pytest.mark.parametrize("remaining", ["0", "-1"])
+    async def test__parse_ratelimits_when_remaining_header_under_or_equal_to_0(self, rest_client, remaining):
         class StubResponse:
             status = http.HTTPStatus.TOO_MANY_REQUESTS
             content_type = rest._APPLICATION_JSON
-            headers = {rest._X_RATELIMIT_SCOPE_HEADER: "user", rest._X_RATELIMIT_REMAINING_HEADER: "0"}
+            headers = {
+                rest._X_RATELIMIT_SCOPE_HEADER: "user",
+                rest._X_RATELIMIT_REMAINING_HEADER: remaining,
+                rest._X_RATELIMIT_BUCKET_HEADER: "bucket",
+            }
             real_url = "https://some.url"
 
-            async def json(self):
-                return {"retry_after": "2", "global": False}
+            async def read(self):
+                return '{"retry_after": "2", "global": false}'
 
+        rest_client._bucket_manager.max_rate_limit = 300
         route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
-        assert await rest_client._parse_ratelimits(route, "some auth", StubResponse()) == 0
+        assert await rest_client._parse_ratelimits(route, "some auth", StubResponse()) == 2.0
+
+    async def test__parse_ratelimits_when_user_scope_bucket_retry_after_is_too_long(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.TOO_MANY_REQUESTS
+            content_type = rest._APPLICATION_JSON
+            headers = {
+                rest._X_RATELIMIT_SCOPE_HEADER: "user",
+                rest._X_RATELIMIT_REMAINING_HEADER: "0",
+                rest._X_RATELIMIT_BUCKET_HEADER: "bucket",
+            }
+            real_url = "https://some.url"
+
+            async def read(self):
+                return '{"retry_after": 4, "global": false}'
+
+        rest_client._bucket_manager.max_rate_limit = 3
+        route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
+
+        with pytest.raises(errors.RateLimitTooLongError) as exc_info:
+            await rest_client._parse_ratelimits(route, "some auth", StubResponse())
+
+        assert exc_info.value.retry_after == 4.0
 
     async def test__parse_ratelimits_when_retry_after_is_not_too_long(self, rest_client):
         class StubResponse:
@@ -3169,6 +3810,7 @@ class TestRESTClientImplAsync:
             mentions_reply=serde.UNSET,
             user_mentions=[9876],
             role_mentions=[1234],
+            include_allowed_mentions=True,
             edit=True,
         )
         mock_form.add_field.assert_called_once_with(
@@ -3220,6 +3862,7 @@ class TestRESTClientImplAsync:
             mentions_reply=serde.UNSET,
             user_mentions=[9876],
             role_mentions=[1234],
+            include_allowed_mentions=True,
             edit=True,
         )
         rest_client._request.assert_awaited_once_with(expected_route, json={"testing": "ensure_in_test"})

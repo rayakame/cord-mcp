@@ -98,20 +98,20 @@ class ShardReadyEvent(ShardStateEvent, frozen=True, kw_only=True):
     """ID for this session."""
 
     my_user: users.OwnUser
-    """User for the current bot account this connection is authenticated with."""
+    """User for the authenticated account this connection is authenticated with."""
 
     unavailable_guilds: typing.Sequence[snowflakes.Snowflake]
-    """Sequence of the IDs for all guilds this bot is currently in.
+    """Sequence of the IDs for all guilds the authenticated account is currently in.
 
     All guilds will start off "unavailable" and should become available after
     a few seconds of connecting one-by-one.
     """
 
-    application_id: snowflakes.Snowflake
-    """ID of the application this ready event is for."""
+    application_id: snowflakes.Snowflake | None = None
+    """ID of the application this ready event is for, or `None` for user accounts."""
 
-    application_flags: applications.ApplicationFlags
-    """Flags of the application this ready event is for."""
+    application_flags: applications.ApplicationFlags = applications.ApplicationFlags(0)
+    """Flags of the application this ready event is for, or zero for user accounts."""
 
 
 class ShardResumedEvent(ShardStateEvent, frozen=True, kw_only=True):

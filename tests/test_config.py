@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cord_mcp.config import CordMCPConfig, normalize_bot_token
+from cord_mcp.config import CordMCPConfig, normalize_bot_token, normalize_token
 
 
 class TestNormalizeBotToken:
@@ -13,9 +13,25 @@ class TestNormalizeBotToken:
         assert normalize_bot_token("bot MTIzNDU2.abcdef.xyz") == "MTIzNDU2.abcdef.xyz"
         assert normalize_bot_token("MTIzNDU2.abcdef.xyz") == "MTIzNDU2.abcdef.xyz"
 
-    def test_rejects_bearer_and_empty_tokens(self) -> None:
-        with pytest.raises(ValueError, match="Bearer/OAuth2"):
-            normalize_bot_token("Bearer secret")
+    def test_strips_bearer_prefix(self) -> None:
+        assert normalize_bot_token("Bearer secret") == "secret"
+
+    def test_resolves_token_type_from_prefix(self) -> None:
+        assert normalize_token("Bot bot-token") == ("bot-token", "bot")
+        assert normalize_token("Bearer access-token") == ("access-token", "bearer")
+        assert normalize_token("user-token") == ("user-token", "auto")
+        assert normalize_token("user-token", "user") == ("user-token", "user")
+
+    def test_explicit_token_type_wins_over_prefix(self) -> None:
+        assert normalize_token("Bearer token", "bot") == ("token", "bot")
+        assert normalize_token("Bot token", "user") == ("token", "user")
+
+    @pytest.mark.parametrize("raw", ["Bot Bearer secret", "bot bearer", "Bearer Bot secret", "bearer bot"])
+    def test_rejects_mixed_prefixes(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="both"):
+            normalize_token(raw)
+
+    def test_rejects_empty_tokens(self) -> None:
         with pytest.raises(ValueError, match="empty"):
             normalize_bot_token("   ")
         with pytest.raises(ValueError, match="empty"):
@@ -26,8 +42,14 @@ class TestCordMCPConfig:
     def test_from_env_defaults(self) -> None:
         cfg = CordMCPConfig.from_env({"DISCORD_TOKEN": "Bot test.token.value"})
         assert cfg.token == "test.token.value"
+        assert cfg.token_type == "bot"
         assert cfg.mode == "gateway"
         assert cfg.intents == "auto"
+        assert cfg.rate_limit_mode == "auto"
+        assert cfg.uses_safe_rate_limits("user") is True
+        assert cfg.uses_safe_rate_limits("bearer") is True
+        assert cfg.uses_safe_rate_limits("bot") is False
+        assert cfg.uses_safe_rate_limits("auto") is False
         assert isinstance(cfg.db_path, Path)
         assert cfg.read_only is False
         assert cfg.allowed_guild_ids is None
@@ -39,10 +61,12 @@ class TestCordMCPConfig:
     def test_from_env_custom_settings(self) -> None:
         env = {
             "CORD_MCP_TOKEN": "tok123",
+            "CORD_MCP_TOKEN_TYPE": "user",
             "CORD_MCP_MODE": "rest",
             "CORD_MCP_INTENTS": "GUILDS,GUILD_MESSAGES",
             "CORD_MCP_DB_PATH": ":memory:",
             "CORD_MCP_READ_ONLY": "true",
+            "CORD_MCP_RATE_LIMIT_MODE": "safe",
             "CORD_MCP_ALLOWED_GUILDS": "111, 222 ,",
             "CORD_MCP_TRANSPORT": "streamable-http",
             "CORD_MCP_HOST": "0.0.0.0",
@@ -53,7 +77,10 @@ class TestCordMCPConfig:
         }
         cfg = CordMCPConfig.from_env(env)
         assert cfg.token == "tok123"
+        assert cfg.token_type == "user"
         assert cfg.mode == "rest"
+        assert cfg.rate_limit_mode == "safe"
+        assert cfg.uses_safe_rate_limits("bot") is True
         assert cfg.intents == "GUILDS,GUILD_MESSAGES"
         assert cfg.db_path == ":memory:"
         assert cfg.read_only is True
@@ -74,6 +101,13 @@ class TestCordMCPConfig:
             CordMCPConfig.from_env({"DISCORD_TOKEN": "tok", "CORD_MCP_MODE": "invalid"})
         with pytest.raises(ValueError, match="CORD_MCP_TRANSPORT"):
             CordMCPConfig.from_env({"DISCORD_TOKEN": "tok", "CORD_MCP_TRANSPORT": "ws"})
+        with pytest.raises(ValueError, match="CORD_MCP_TOKEN_TYPE"):
+            CordMCPConfig.from_env({"DISCORD_TOKEN": "tok", "CORD_MCP_TOKEN_TYPE": "oauth"})
+        with pytest.raises(ValueError, match="CORD_MCP_RATE_LIMIT_MODE"):
+            CordMCPConfig.from_env({"DISCORD_TOKEN": "tok", "CORD_MCP_RATE_LIMIT_MODE": "turbo"})
+        bearer = CordMCPConfig.from_env({"DISCORD_TOKEN": "Bearer tok"})
+        assert bearer.token_type == "bearer"
+        assert bearer.mode == "gateway"
         with pytest.raises(ValueError, match="boolean"):
             CordMCPConfig.from_env({"DISCORD_TOKEN": "tok", "CORD_MCP_READ_ONLY": "maybe"})
         with pytest.raises(ValueError, match="positive"):

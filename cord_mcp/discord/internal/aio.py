@@ -22,9 +22,19 @@
 
 from __future__ import annotations
 
-__all__: typing.Sequence[str] = ("all_of", "completed_future", "destroy_loop", "first_completed", "get_or_make_loop")
+__all__: typing.Sequence[str] = (
+    "all_of",
+    "cancel_and_wait",
+    "completed_future",
+    "destroy_loop",
+    "first_completed",
+    "get_or_make_loop",
+    "wait_for_listeners",
+    "waiting_owner",
+)
 
 import asyncio
+import contextvars
 import typing
 
 if typing.TYPE_CHECKING:
@@ -87,14 +97,7 @@ async def first_completed(*aws: typing.Awaitable[typing.Any]) -> None:
         msg = "first_completed gatherer cancelled"
         raise asyncio.CancelledError(msg) from None
     finally:
-        for f in fs:
-            if not f.done() and not f.cancelled():
-                f.cancel()
-                # Asyncio gathering futures complain if not awaited after cancellation
-                try:
-                    await f
-                except asyncio.CancelledError:
-                    pass
+        await cancel_and_wait(fs)
 
 
 async def all_of[T_co](*aws: typing.Awaitable[T_co]) -> typing.Sequence[T_co]:
@@ -121,20 +124,130 @@ async def all_of[T_co](*aws: typing.Awaitable[T_co]) -> typing.Sequence[T_co]:
         msg = "all_of gatherer cancelled"
         raise asyncio.CancelledError(msg) from None
     finally:
-        for f in fs:
-            if not f.done() and not f.cancelled():
-                f.cancel()
-                # Asyncio gathering futures complain if not awaited after cancellation
-                try:
-                    await f
-                except asyncio.CancelledError:
-                    pass
+        await cancel_and_wait((*fs, gatherer))
 
-        gatherer.cancel()
+
+async def cancel_and_wait(
+    fs: typing.Iterable[asyncio.Future[typing.Any]], /, *, on_cancel: typing.Callable[[], object] | None = None
+) -> None:
+    """Cancel the futures that are not done yet and wait until all of them are.
+
+    If the caller is cancelled meanwhile, this calls `on_cancel` once, still
+    waits for the futures and then raises that cancellation. Otherwise, the
+    first exception other than [`asyncio.CancelledError`][] that a cancelled
+    future finished with is raised.
+
+    Parameters
+    ----------
+    fs
+        Futures to cancel.
+    on_cancel
+        Called the first time the caller is cancelled while waiting.
+    """
+    pending = [f for f in fs if not f.done()]
+    if not pending:
+        return
+
+    for f in pending:
+        f.cancel()
+
+    cancellation: asyncio.CancelledError | None = None
+    while True:
         try:
-            await gatherer
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait(pending)
+        except asyncio.CancelledError as ex:
+            if cancellation is None and on_cancel is not None:
+                on_cancel()
+            cancellation = ex
+        else:
+            break
+
+    # A cancelled gather finishes with a CancelledError exception and logs it unless it is retrieved.
+    exceptions = [f.exception() for f in pending if not f.cancelled()]
+    if cancellation is not None:
+        raise cancellation
+
+    for exception in exceptions:
+        if exception is not None and not isinstance(exception, asyncio.CancelledError):
+            raise exception
+
+
+class _ListenerWait:
+    __slots__ = ("owner", "waiting")
+
+    def __init__(self, owner: object) -> None:
+        self.owner = owner
+        self.waiting = False
+
+
+_LISTENER_WAIT: typing.Final[contextvars.ContextVar[_ListenerWait | None]] = contextvars.ContextVar(
+    "listener_wait", default=None
+)
+# The event loop only keeps weak references to tasks, and listeners may outlive the wait for them.
+_RUNNING_LISTENERS: typing.Final[set[asyncio.Future[typing.Any]]] = set()
+
+
+def _retrieve_exception(future: asyncio.Future[typing.Any]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+async def wait_for_listeners(
+    dispatch: typing.Callable[[], typing.Awaitable[typing.Any]],
+    /,
+    *,
+    owner: object = None,
+    stop: asyncio.Future[typing.Any] | None = None,
+) -> None:
+    """Start event listeners and wait for them without ever cancelling them.
+
+    The wait ends once the listeners finish, `stop` is done, or the caller is
+    cancelled. While it lasts, [`waiting_owner`][] returns `owner` inside the
+    listeners and the tasks they start.
+
+    Parameters
+    ----------
+    dispatch
+        Starts the listeners and returns an awaitable that finishes with them.
+    owner
+        What waits for the listeners.
+    stop
+        A future that ends the wait once it is done.
+    """
+    wait = _ListenerWait(owner)
+    # An eager task factory runs the listeners' first step inside dispatch().
+    wait.waiting = stop is None or not stop.done()
+    try:
+        token = _LISTENER_WAIT.set(wait)
+        try:
+            listeners = asyncio.ensure_future(dispatch())
+        finally:
+            _LISTENER_WAIT.reset(token)
+
+        listeners.add_done_callback(_retrieve_exception)
+        if not listeners.done():
+            _RUNNING_LISTENERS.add(listeners)
+            listeners.add_done_callback(_RUNNING_LISTENERS.discard)
+
+        if listeners.done() or (stop is not None and stop.done()):
+            return
+
+        await asyncio.wait((listeners,) if stop is None else (listeners, stop), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        wait.waiting = False
+
+
+def waiting_owner() -> object:
+    """Return the `owner` of the [`wait_for_listeners`][] call still waiting for the current task, if any.
+
+    Returns
+    -------
+    object
+        The owner, or [`None`][] when the current task was not started by
+        listeners that are still waited for.
+    """
+    wait = _LISTENER_WAIT.get()
+    return wait.owner if wait is not None and wait.waiting else None
 
 
 def get_or_make_loop(

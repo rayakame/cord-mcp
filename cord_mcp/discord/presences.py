@@ -259,6 +259,8 @@ class Status(str, enums.Enum):
     IDLE = "idle"
     DO_NOT_DISTURB = "dnd"
     OFFLINE = "offline"
+    UNKNOWN = "unknown"
+    """Used for the initial user-token IDENTIFY to keep the account's current status."""
 
 
 class ClientStatus(msgspec.Struct, frozen=True, kw_only=True):

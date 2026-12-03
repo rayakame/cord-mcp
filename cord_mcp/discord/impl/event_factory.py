@@ -840,8 +840,8 @@ class EventFactoryImpl(event_factory.EventFactory):
     def deserialize_ready_event(
         self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject
     ) -> shard_events.ShardReadyEvent:
-        app_payload = payload["application"]
-        raw_flags = app_payload.get("flags_new", app_payload.get("flags", 0))
+        app_payload = typing.cast("data_binding.JSONObject", payload.get("application") or {})
+        raw_flags = typing.cast("int", app_payload.get("flags_new", app_payload.get("flags", 0)))
         return shard_events.ShardReadyEvent(
             shard_id=shard.id,
             actual_gateway_version=int(payload["v"]),
@@ -849,7 +849,7 @@ class EventFactoryImpl(event_factory.EventFactory):
             session_id=payload["session_id"],
             my_user=serde.convert(payload["user"], user_models.OwnUser),
             unavailable_guilds=[snowflakes.Snowflake(guild["id"]) for guild in payload["guilds"]],
-            application_id=snowflakes.Snowflake(app_payload["id"]),
+            application_id=snowflakes.Snowflake(app_payload["id"]) if "id" in app_payload else None,
             application_flags=application_models.ApplicationFlags(int(raw_flags)),
         )
 

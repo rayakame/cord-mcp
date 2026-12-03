@@ -261,7 +261,6 @@ class RESTBucket(rate_limits.WindowedBurstRateLimiter):
 
     __slots__: typing.Sequence[str] = (
         "_compiled_route",
-        "_global_ratelimit",
         "_in_transit",
         "_is_fixed",
         "_is_unknown",
@@ -290,19 +289,12 @@ class RESTBucket(rate_limits.WindowedBurstRateLimiter):
     limit: int
     # <<inherited docstring from WindowedBurstRateLimiter>>.
 
-    def __init__(
-        self,
-        name: str,
-        compiled_route: routes.CompiledRoute,
-        global_ratelimit: rate_limits.ManualRateLimiter,
-        max_rate_limit: float,
-    ) -> None:
+    def __init__(self, name: str, compiled_route: routes.CompiledRoute, max_rate_limit: float) -> None:
         super().__init__(name, 1, 1)
         self.move_at = self.reset_at = time.time() + self.period
         self._is_fixed = False
         self._compiled_route = compiled_route
         self._max_rate_limit = max_rate_limit
-        self._global_ratelimit = global_ratelimit
         self._out_of_sync = False
         self._is_unknown = True
 
@@ -339,44 +331,33 @@ class RESTBucket(rate_limits.WindowedBurstRateLimiter):
         """
         if self._in_transit >= self.limit:
             async with self._transit_event_lock:
-                self._transit_complete_event = asyncio.Event()
-                await self._transit_complete_event.wait()
+                # A cancelled waiter can swallow the last release(); with nothing in transit no other one comes.
+                if self._in_transit:
+                    self._transit_complete_event = asyncio.Event()
+                    await self._transit_complete_event.wait()
 
         self._in_transit += 1
+        try:
+            if self._is_unknown:
+                return
 
-        if self._is_unknown:
-            return
+            now = time.time()
 
-        now = time.time()
+            if self.remaining == 0 and self.move_at - now > self._max_rate_limit:
+                raise errors.RateLimitTooLongError(
+                    route=self._compiled_route,
+                    is_global=False,
+                    retry_after=self.get_time_until_increase(time.time()),
+                    max_retry_after=self._max_rate_limit,
+                    reset_at=self.move_at,
+                    limit=self.limit,
+                    period=self.period,
+                )
 
-        if self.remaining == 0 and self.move_at - now > self._max_rate_limit:
-            self._in_transit -= 1
-            raise errors.RateLimitTooLongError(
-                route=self._compiled_route,
-                is_global=False,
-                retry_after=self.get_time_until_increase(time.time()),
-                max_retry_after=self._max_rate_limit,
-                reset_at=self.move_at,
-                limit=self.limit,
-                period=self.period,
-            )
-
-        await super().acquire()
-
-        global_ratelimit = self._global_ratelimit
-        if global_ratelimit.reset_at and (global_ratelimit.reset_at - now) > self._max_rate_limit:
-            self._in_transit -= 1
-            raise errors.RateLimitTooLongError(
-                route=self._compiled_route,
-                is_global=True,
-                retry_after=global_ratelimit.reset_at - now,
-                max_retry_after=self._max_rate_limit,
-                reset_at=global_ratelimit.reset_at,
-                limit=None,
-                period=None,
-            )
-
-        await global_ratelimit.acquire()
+            await super().acquire()
+        except BaseException:
+            self.release()
+            raise
 
     def release(self) -> None:
         """Release the bucket."""
@@ -386,6 +367,15 @@ class RESTBucket(rate_limits.WindowedBurstRateLimiter):
 
         if self._in_transit > 0:
             self._in_transit -= 1
+
+    @typing.override
+    def get_time_until_increase(self, now: float) -> float:
+        if not self.is_rate_limited(now):
+            return 0.0
+        if now < self.move_at:
+            return self.move_at - now
+        # move_window() holds an out-of-sync window for one more period; returning <= 0 would spin throttle().
+        return max(self.move_at + self.period - now, 0.001)
 
     @typing.override
     def move_window(self, now: float) -> None:
@@ -399,6 +389,11 @@ class RESTBucket(rate_limits.WindowedBurstRateLimiter):
                 self.remaining = self.limit
                 self._out_of_sync = True
                 self.move_at = now + self.period
+            elif self.period <= 0:
+                # `X-RateLimit-Reset-After: 0` leaves no period to slide by: the whole window has passed.
+                self.remaining = self.limit
+                self.move_at = now
+                self._out_of_sync = True
             else:
                 # Slide the window along
                 gain = math.floor((now - self.move_at) / self.period) + 1
@@ -587,6 +582,12 @@ class RESTBucketManager:
     def max_rate_limit(self) -> float:
         return self._max_rate_limit
 
+    @max_rate_limit.setter
+    def max_rate_limit(self, value: float) -> None:
+        self._max_rate_limit = value
+        for bucket in self._real_hashes_to_buckets.values():
+            bucket._max_rate_limit = value  # pyright: ignore[reportPrivateUsage]
+
     @property
     def is_alive(self) -> bool:
         """Whether the component is alive."""
@@ -725,7 +726,7 @@ class RESTBucketManager:
             # Ensure new buckets always have an unknown hash
             real_bucket_hash = _create_unknown_hash(compiled_route, authentication_hash)
             _LOGGER.debug("%s is being mapped to new bucket %s", compiled_route, real_bucket_hash)
-            bucket = RESTBucket(real_bucket_hash, compiled_route, self._global_ratelimit, self._max_rate_limit)
+            bucket = RESTBucket(real_bucket_hash, compiled_route, self._max_rate_limit)
             self._real_hashes_to_buckets[real_bucket_hash] = bucket
 
         return bucket
@@ -801,7 +802,7 @@ class RESTBucketManager:
                     limit_header,
                     remaining_header,
                 )
-                bucket = RESTBucket(UNKNOWN_HASH, compiled_route, self._global_ratelimit, self._max_rate_limit)
+                bucket = RESTBucket(UNKNOWN_HASH, compiled_route, self._max_rate_limit)
 
             bucket.resolve(real_bucket_hash, remaining_header, limit_header, reset_at, reset_after)
             self._real_hashes_to_buckets[real_bucket_hash] = bucket
@@ -809,12 +810,56 @@ class RESTBucketManager:
 
         bucket.update_rate_limit(remaining_header, limit_header, reset_at, reset_after)
 
+    async def acquire_global(self, compiled_route: routes.CompiledRoute) -> None:
+        """Wait until no pause set by [`cord_mcp.discord.impl.buckets.RESTBucketManager.throttle`][] is active.
+
+        Every request must call this right before it is sent, whether its bucket is known or not.
+
+        Parameters
+        ----------
+        compiled_route
+            The route about to be requested, used for the error.
+
+        Raises
+        ------
+        cord_mcp.discord.errors.RateLimitTooLongError
+            If the pause lasts longer than `max_rate_limit`.
+        """
+        global_ratelimit = self._global_ratelimit
+        while global_ratelimit.throttle_task is not None:
+            reset_at = global_ratelimit.reset_at
+            if reset_at is not None:
+                now = time.time()
+                if reset_at - now > self._max_rate_limit:
+                    raise errors.RateLimitTooLongError(
+                        route=compiled_route,
+                        is_global=True,
+                        retry_after=reset_at - now,
+                        max_retry_after=self._max_rate_limit,
+                        reset_at=reset_at,
+                        limit=None,
+                        period=None,
+                    )
+
+            await global_ratelimit.acquire()
+
     def throttle(self, retry_after: float) -> None:
-        """Throttle the global ratelimit for the buckets.
+        """Pause all requests through this manager, e.g. after a global or Cloudflare rate limit.
+
+        A shorter pause never cuts an active longer one short.
 
         Parameters
         ----------
         retry_after
             How long to throttle for.
         """
-        self._global_ratelimit.throttle(retry_after)
+        global_ratelimit = self._global_ratelimit
+        reset_at = global_ratelimit.reset_at
+        if reset_at is not None and reset_at >= time.time() + retry_after:
+            return
+        global_ratelimit.throttle(retry_after)
+        # Requests queued under the shorter pause must check the new one against max_rate_limit.
+        while global_ratelimit.queue:
+            waiter = global_ratelimit.queue.pop(0)
+            if not waiter.done():
+                waiter.set_result(None)

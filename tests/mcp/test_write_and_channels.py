@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
 
 from cord_mcp.discord.channels import ChannelFlag, PermissionOverwriteType
 from cord_mcp.discord.emojis import CustomEmoji
+from cord_mcp.discord.errors import ForbiddenError, RateLimitTooLongError
 from cord_mcp.discord.files import Bytes
+from cord_mcp.discord.impl import config as config_impl
+from cord_mcp.discord.impl.rest import RESTClientImpl
+from cord_mcp.discord.internal import routes
 from cord_mcp.discord.messages import MessageFlag
 from cord_mcp.discord.snowflakes import Snowflake
 from cord_mcp.runtime.converters import message_to_stored
@@ -15,6 +23,7 @@ from cord_mcp.store.models import SearchQuery
 from tests.mcp.conftest import (
     ARCHIVED_PRIV_THREAD_ID,
     ARCHIVED_PUB_THREAD_ID,
+    BOT_ID,
     CAT_ID,
     CH_FORUM_ID,
     CH_NEWS_ID,
@@ -37,6 +46,7 @@ from tests.mcp.conftest import (
     call_tool_json,
     make_message,
     make_public_thread,
+    make_user,
 )
 
 # ---------------------------------------------------------------------------
@@ -311,6 +321,246 @@ async def test_forward_edit_delete_bulk_delete_pins_reactions_poll_typing_crossp
 # ---------------------------------------------------------------------------
 # 2. All 12 `channels_threads` Tools
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("token_type", "label"), [("user", "User tokens"), ("bearer", "OAuth2 bearer tokens")])
+async def test_edit_message_user_token_rejects_foreign_author(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, token_type: str, label: str
+) -> None:
+    engine._token_type = token_type  # type: ignore[assignment]
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+
+    result = await mcp_client.call_tool(
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "nope"},
+    )
+
+    assert result.is_error is True
+    assert f"{label} can only edit messages authored by the authenticated account" in result.content[0].text
+
+
+@pytest.mark.parametrize(("token_type", "label"), [("user", "User tokens"), ("bearer", "OAuth2 bearer tokens")])
+async def test_end_poll_names_the_token_type_for_foreign_polls(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, token_type: str, label: str
+) -> None:
+    engine._token_type = token_type  # type: ignore[assignment]
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+
+    result = await mcp_client.call_tool("end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+
+    assert result.is_error is True
+    assert f"{label} can only end polls on messages authored by the authenticated account" in result.content[0].text
+
+
+async def test_edit_message_user_token_allows_own_message(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    assert engine.me is not None
+    assert engine.me.id == BOT_ID
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user(user_id=BOT_ID)))
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+
+
+@pytest.mark.parametrize("token_type", ["user", "bearer"])
+async def test_edit_message_user_token_leaves_unreadable_authors_to_discord(
+    mcp_client: MCPTestClient,
+    spec_rest_client: Any,
+    engine: CordMCPEngine,
+    sample_entities: dict[str, Any],
+    token_type: str,
+) -> None:
+    engine._token_type = token_type  # type: ignore[assignment]
+    spec_rest_client.fetch_message.side_effect = ForbiddenError(
+        url="https://discord.com/api/v10/channels/1/messages/2", headers={}, raw_body=b"", message="Missing Access"
+    )
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
+async def test_edit_message_user_token_defers_to_discord_when_the_author_lookup_is_rate_limited(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.fetch_message.side_effect = RateLimitTooLongError(
+        route=routes.GET_CHANNEL_MESSAGE.compile(channel=CH_TEXT_ID, message=MSG_TARGET_ID),
+        is_global=False,
+        retry_after=1200.0,
+        max_retry_after=900.0,
+        reset_at=0.0,
+        limit=None,
+        period=None,
+    )
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
+async def test_edit_message_user_token_defers_to_discord_when_the_account_lookup_is_rate_limited(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    engine._me = None
+    spec_rest_client.fetch_my_user.side_effect = RateLimitTooLongError(
+        route=routes.GET_MY_USER.compile(),
+        is_global=False,
+        retry_after=1200.0,
+        max_retry_after=900.0,
+        reset_at=0.0,
+        limit=None,
+        period=None,
+    )
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
+async def test_end_poll_user_token_leaves_unreadable_authors_to_discord(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.fetch_message.side_effect = ForbiddenError(
+        url="https://discord.com/api/v10/channels/1/messages/2", headers={}, raw_body=b"", message="Missing Access"
+    )
+    spec_rest_client.end_poll.return_value = sample_entities["msg_poll"]
+
+    own = await call_tool_json(mcp_client, "end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+
+    assert own["id"] == str(MSG_POLL_ID)
+    spec_rest_client.end_poll.assert_awaited_once()
+
+
+async def test_end_poll_user_token_checks_author(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+    foreign = await mcp_client.call_tool("end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+    assert foreign.is_error is True
+    assert "authenticated account" in foreign.content[0].text
+
+    spec_rest_client.fetch_message.side_effect = AsyncMock(
+        return_value=make_message(message_id=MSG_POLL_ID, author=make_user(user_id=BOT_ID))
+    )
+    spec_rest_client.end_poll.return_value = sample_entities["msg_poll"]
+    own = await call_tool_json(mcp_client, "end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+    assert own["id"] == str(MSG_POLL_ID)
+
+
+async def test_edit_message_user_token_allows_flag_only_foreign(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "suppress_embeds": True},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.fetch_message.assert_not_called()
+    spec_rest_client.edit_message.assert_awaited_once()
+    assert "mentions_everyone" not in spec_rest_client.edit_message.await_args.kwargs
+
+
+async def test_edit_message_passes_omit_allowed_mentions_only_for_flag_only_edits(
+    mcp_client: MCPTestClient, spec_rest_client: Any, sample_entities: dict[str, Any]
+) -> None:
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+    target = {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID)}
+
+    await call_tool_json(mcp_client, "edit_message", {**target, "content": "edited"})
+    assert "omit_allowed_mentions" not in spec_rest_client.edit_message.await_args.kwargs
+
+    await call_tool_json(mcp_client, "edit_message", {**target, "suppress_embeds": True})
+    assert spec_rest_client.edit_message.await_args.kwargs["omit_allowed_mentions"] is True
+
+
+class _CapturedRequest(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("arguments", "sends_allowed_mentions"),
+    [({"suppress_embeds": True}, False), ({"content": "edited"}, True)],
+    ids=["flags-only", "content"],
+)
+async def test_edit_message_bot_patch_body(
+    mcp_client: MCPTestClient,
+    spec_rest_client: Any,
+    engine: CordMCPEngine,
+    sample_entities: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: dict[str, Any],
+    sends_allowed_mentions: bool,
+) -> None:
+    assert engine.token_type == "bot"
+    bodies: list[Any] = []
+
+    async def _request(_self: RESTClientImpl, _route: Any, **kwargs: Any) -> Any:
+        bodies.append(kwargs.get("json"))
+        raise _CapturedRequest
+
+    monkeypatch.setattr(RESTClientImpl, "_request", _request)
+    real = RESTClientImpl(
+        cache=None,
+        executor=None,
+        http_settings=config_impl.HTTPSettings(),
+        proxy_settings=config_impl.ProxySettings(),
+        token="a.b.c",
+        token_type="Bot",
+        rest_url=None,
+    )
+
+    async def _edit_through_the_real_client(*args: Any, **kwargs: Any) -> Any:
+        with contextlib.suppress(_CapturedRequest):
+            await real.edit_message(*args, **kwargs)
+        return sample_entities["msg_target"]
+
+    spec_rest_client.edit_message.side_effect = _edit_through_the_real_client
+
+    await call_tool_json(
+        mcp_client, "edit_message", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), **arguments}
+    )
+
+    (body,) = bodies
+    assert ("allowed_mentions" in body) is sends_allowed_mentions
+    if not sends_allowed_mentions:
+        assert body == {"flags": int(MessageFlag.SUPPRESS_EMBEDS)}
+    spec_rest_client.fetch_message.assert_not_called()
 
 
 async def test_channels_crud_reorder_and_permission_overwrites(

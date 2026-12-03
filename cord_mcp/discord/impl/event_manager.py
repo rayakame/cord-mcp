@@ -66,6 +66,18 @@ if typing.TYPE_CHECKING:
 
 
 _LOGGER: typing.Final[logging.Logger] = logging.getLogger("cord_mcp.discord.event_manager")
+_GUILD_CACHE_COMPONENTS: typing.Final[config.CacheComponents] = (
+    config.CacheComponents.GUILDS
+    | config.CacheComponents.GUILD_CHANNELS
+    | config.CacheComponents.EMOJIS
+    | config.CacheComponents.GUILD_STICKERS
+    | config.CacheComponents.GUILD_SOUNDBOARD_SOUNDS
+    | config.CacheComponents.ROLES
+    | config.CacheComponents.MEMBERS
+    | config.CacheComponents.PRESENCES
+    | config.CacheComponents.VOICE_STATES
+    | config.CacheComponents.GUILD_THREADS
+)
 
 
 def _fixed_size_nonce() -> str:
@@ -118,16 +130,107 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     def _cache_enabled_for(self, components: config.CacheComponents, /) -> bool:
         return self._cache is not None and (self._cache.settings.components & components) == components
 
-    @event_manager_base.filtered(shard_events.ShardReadyEvent, config.CacheComponents.ME)
+    @event_manager_base.filtered(shard_events.ShardReadyEvent, config.CacheComponents.ME | _GUILD_CACHE_COMPONENTS)
     def on_ready(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#ready for more info."""
-        # TODO: cache unavailable guilds on startup, I didn't bother for the time being.
         event = self._event_factory.deserialize_ready_event(shard, payload)
 
         if self._cache:
             self._cache.update_me(event.my_user)
+            try:
+                self._cache_ready_guilds(shard, payload)
+            except Exception:
+                _LOGGER.exception("failed to cache guilds from READY")
 
         self.dispatch(event)
+
+    def _cache_ready_guilds(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
+        # User sessions get full guilds in READY; bots only get unavailable stubs and a GUILD_CREATE per guild.
+        for guild_payload in payload.get("guilds", ()):
+            if "roles" not in guild_payload:
+                continue
+
+            try:
+                gd = guilds.deserialize_gateway_guild(guild_payload, user_id=shard.get_user_id())
+                self._cache_gateway_guild(shard, gd.guild.id, gd)
+            except Exception as ex:
+                _LOGGER.warning("failed to cache guild %s from READY: %r", guild_payload.get("id"), ex)
+
+    def _cache_gateway_guild(
+        self,
+        shard: gateway_shard.GatewayShard,
+        guild_id: snowflakes.Snowflake,
+        gd: guild_events.GuildAvailableEvent | guild_events.GuildJoinEvent | guilds.GatewayGuildPayload,
+    ) -> None:
+        if not self._cache:
+            return
+
+        # We also filter here to prevent iterating over them and calling a function that won't do anything
+        channels = gd.channels if self._cache_enabled_for(config.CacheComponents.GUILD_CHANNELS) else None
+        emojis = gd.emojis if self._cache_enabled_for(config.CacheComponents.EMOJIS) else None
+        stickers = gd.stickers if self._cache_enabled_for(config.CacheComponents.GUILD_STICKERS) else None
+        soundboard_sounds = (
+            gd.soundboard_sounds if self._cache_enabled_for(config.CacheComponents.GUILD_SOUNDBOARD_SOUNDS) else None
+        )
+        guild = gd.guild if self._cache_enabled_for(config.CacheComponents.GUILDS) else None
+        members = gd.members if self._cache_enabled_for(config.CacheComponents.MEMBERS) else None
+        presences = gd.presences if self._cache_enabled_for(config.CacheComponents.PRESENCES) else None
+        roles = gd.roles if self._cache_enabled_for(config.CacheComponents.ROLES) else None
+        voice_states = gd.voice_states if self._cache_enabled_for(config.CacheComponents.VOICE_STATES) else None
+        threads = gd.threads if self._cache_enabled_for(config.CacheComponents.GUILD_THREADS) else None
+
+        if guild:
+            self._cache.update_guild(guild)
+
+        if channels is not None:
+            self._cache.clear_guild_channels_for_guild(guild_id)
+            for channel in channels.values():
+                self._cache.set_guild_channel(channel)
+
+        if emojis:
+            self._cache.clear_emojis_for_guild(guild_id)
+            for emoji in emojis.values():
+                self._cache.set_emoji(emoji)
+
+        if stickers:
+            self._cache.clear_stickers_for_guild(guild_id)
+            for sticker in stickers.values():
+                self._cache.set_sticker(sticker)
+
+        if soundboard_sounds:
+            self._cache.clear_soundboard_sounds_for_guild(guild_id)
+            for sound in soundboard_sounds.values():
+                self._cache.set_soundboard_sound(sound)
+
+        if roles:
+            self._cache.clear_roles_for_guild(guild_id)
+            for role in roles.values():
+                self._cache.set_role(role)
+
+        if members:
+            # TODO: do we really want to invalidate these all after an outage.
+            self._cache.clear_members_for_guild(guild_id)
+            if not self._cache.settings.only_my_member:
+                for member in members.values():
+                    self._cache.set_member(member)
+            else:
+                my_member = members[shard.get_user_id()]
+                self._cache.set_member(my_member)
+
+        if presences:
+            self._cache.clear_presences_for_guild(guild_id)
+            for presence in presences.values():
+                self._cache.set_presence(presence)
+
+        if voice_states is not None:
+            self._cache.clear_voice_states_for_guild(guild_id)
+            for voice_state in voice_states.values():
+                self._cache.set_voice_state(voice_state)
+
+        if threads is not None:
+            self._cache.clear_threads_for_guild(guild_id)
+            for thread in threads.values():
+                self._cache.set_thread(thread)
 
     @event_manager_base.filtered(shard_events.ShardResumedEvent)
     def on_resumed(self, shard: gateway_shard.GatewayShard, _: data_binding.JSONObject) -> None:
@@ -140,9 +243,17 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     ) -> None:
         return None
 
+    @staticmethod
+    def _is_private_channel_payload(payload: data_binding.JSONObject) -> bool:
+        # DM and group-DM channel events have no guild_id; Hikari only models guild channels here.
+        return "guild_id" not in payload
+
     @event_manager_base.filtered(channel_events.GuildChannelCreateEvent, config.CacheComponents.GUILD_CHANNELS)
     def on_channel_create(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#channel-create for more info."""
+        if self._is_private_channel_payload(payload):
+            return
+
         event = self._event_factory.deserialize_guild_channel_create_event(shard, payload)
 
         if self._cache:
@@ -153,6 +264,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(channel_events.GuildChannelUpdateEvent, config.CacheComponents.GUILD_CHANNELS)
     def on_channel_update(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#channel-update for more info."""
+        if self._is_private_channel_payload(payload):
+            return
+
         old = self._cache.get_guild_channel(snowflakes.Snowflake(payload["id"])) if self._cache else None
         event = self._event_factory.deserialize_guild_channel_update_event(shard, payload, old_channel=old)
 
@@ -167,6 +281,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     )
     def on_channel_delete(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#channel-delete for more info."""
+        if self._is_private_channel_payload(payload):
+            return
+
         event = self._event_factory.deserialize_guild_channel_delete_event(shard, payload)
 
         if self._cache:
@@ -298,113 +415,20 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
             event = None
 
         if event:
-            # We also filter here to prevent iterating over them and calling a function that won't do anything
-            channels = event.channels if self._cache_enabled_for(config.CacheComponents.GUILD_CHANNELS) else None
-            emojis = event.emojis if self._cache_enabled_for(config.CacheComponents.EMOJIS) else None
-            stickers = event.stickers if self._cache_enabled_for(config.CacheComponents.GUILD_STICKERS) else None
-            soundboard_sounds = (
-                event.soundboard_sounds
-                if self._cache_enabled_for(config.CacheComponents.GUILD_SOUNDBOARD_SOUNDS)
-                else None
-            )
-            guild = event.guild if self._cache_enabled_for(config.CacheComponents.GUILDS) else None
             guild_id = event.guild.id
-            members = event.members if self._cache_enabled_for(config.CacheComponents.MEMBERS) else None
-            presences = event.presences if self._cache_enabled_for(config.CacheComponents.PRESENCES) else None
-            roles = event.roles if self._cache_enabled_for(config.CacheComponents.ROLES) else None
-            voice_states = event.voice_states if self._cache_enabled_for(config.CacheComponents.VOICE_STATES) else None
-            threads = event.threads if self._cache_enabled_for(config.CacheComponents.GUILD_THREADS) else None
+            self._cache_gateway_guild(shard, guild_id, event)
 
         elif self._cache:
             _LOGGER.log(ux.TRACE, "Skipping on_guild_create dispatch due to lack of any registered listeners")
             gd = guilds.deserialize_gateway_guild(payload, user_id=shard.get_user_id())
-
-            channels = gd.channels if self._cache_enabled_for(config.CacheComponents.GUILD_CHANNELS) else None
-            emojis = gd.emojis if self._cache_enabled_for(config.CacheComponents.EMOJIS) else None
-            stickers = gd.stickers if self._cache_enabled_for(config.CacheComponents.GUILD_STICKERS) else None
-            soundboard_sounds = (
-                gd.soundboard_sounds
-                if self._cache_enabled_for(config.CacheComponents.GUILD_SOUNDBOARD_SOUNDS)
-                else None
-            )
-            guild = gd.guild if self._cache_enabled_for(config.CacheComponents.GUILDS) else None
             guild_id = gd.guild.id
-            members = gd.members if self._cache_enabled_for(config.CacheComponents.MEMBERS) else None
-            presences = gd.presences if self._cache_enabled_for(config.CacheComponents.PRESENCES) else None
-            roles = gd.roles if self._cache_enabled_for(config.CacheComponents.ROLES) else None
-            voice_states = gd.voice_states if self._cache_enabled_for(config.CacheComponents.VOICE_STATES) else None
-            threads = gd.threads if self._cache_enabled_for(config.CacheComponents.GUILD_THREADS) else None
+            self._cache_gateway_guild(shard, guild_id, gd)
 
         else:
             _LOGGER.log(
                 ux.TRACE, "Skipping on_guild_create raw dispatch due to lack of any registered listeners or cache need"
             )
-
-            channels = None
-            emojis = None
-            stickers = None
-            soundboard_sounds = None
-            guild = None
             guild_id = snowflakes.Snowflake(payload["id"])
-            members = None
-            presences = None
-            roles = None
-            voice_states = None
-            threads = None
-
-        if self._cache:
-            if guild:
-                self._cache.update_guild(guild)
-
-            if channels:
-                self._cache.clear_guild_channels_for_guild(guild_id)
-                for channel in channels.values():
-                    self._cache.set_guild_channel(channel)
-
-            if emojis:
-                self._cache.clear_emojis_for_guild(guild_id)
-                for emoji in emojis.values():
-                    self._cache.set_emoji(emoji)
-
-            if stickers:
-                self._cache.clear_stickers_for_guild(guild_id)
-                for sticker in stickers.values():
-                    self._cache.set_sticker(sticker)
-
-            if soundboard_sounds:
-                self._cache.clear_soundboard_sounds_for_guild(guild_id)
-                for sound in soundboard_sounds.values():
-                    self._cache.set_soundboard_sound(sound)
-
-            if roles:
-                self._cache.clear_roles_for_guild(guild_id)
-                for role in roles.values():
-                    self._cache.set_role(role)
-
-            if members:
-                # TODO: do we really want to invalidate these all after an outage.
-                self._cache.clear_members_for_guild(guild_id)
-                if not self._cache.settings.only_my_member:
-                    for member in members.values():
-                        self._cache.set_member(member)
-                else:
-                    my_member = members[shard.get_user_id()]
-                    self._cache.set_member(my_member)
-
-            if presences:
-                self._cache.clear_presences_for_guild(guild_id)
-                for presence in presences.values():
-                    self._cache.set_presence(presence)
-
-            if voice_states:
-                self._cache.clear_voice_states_for_guild(guild_id)
-                for voice_state in voice_states.values():
-                    self._cache.set_voice_state(voice_state)
-
-            if threads:
-                self._cache.clear_threads_for_guild(guild_id)
-                for thread in threads.values():
-                    self._cache.set_thread(thread)
 
         # We only want to chunk if we are allowed and need to:
         #   Allowed?
@@ -807,6 +831,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(guild_events.PresenceUpdateEvent, config.CacheComponents.PRESENCES)
     def on_presence_update(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#presence-update for more info."""
+        if "guild_id" not in payload:
+            return
+
         old: presences_.MemberPresence | None = None
 
         if self._cache:
@@ -843,6 +870,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(voice_events.VoiceStateUpdateEvent, config.CacheComponents.VOICE_STATES)
     def on_voice_state_update(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#voice-state-update for more info."""
+        if "guild_id" not in payload:
+            return
+
         old: voices.VoiceState | None = None
         if self._cache:
             old = self._cache.get_voice_state(

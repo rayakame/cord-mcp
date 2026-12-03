@@ -26,9 +26,11 @@ import sys
 import warnings
 from unittest import mock
 
+import msgspec
 import pytest
 
 from cord_mcp.discord import applications, errors, presences, serde, snowflakes
+from cord_mcp.discord import capabilities as capabilities_
 from cord_mcp.discord.api import shard as shard_api
 from cord_mcp.discord.impl import cache as cache_impl
 from cord_mcp.discord.impl import config
@@ -203,9 +205,13 @@ class TestGatewayBot:
             cache=bot._cache,
             executor=executor,
             http_settings=bot._http_settings,
+            max_concurrent_requests=None,
             max_rate_limit=200,
+            max_rate_limit_explicit=True,
             max_retries=0,
+            min_request_interval=None,
             proxy_settings=bot._proxy_settings,
+            user_safe_defaults=None,
             dumps=bot._dumps,
             loads=bot._loads,
             rest_url="somewhere.com",
@@ -348,82 +354,73 @@ class TestGatewayBot:
             await bot.close()
 
     @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
     async def test_close_when_already_closing(self, bot):
-        bot._closed_event = mock.Mock()
-        bot._closing_event = mock.Mock(is_set=mock.Mock(return_value=True))
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        bot._closer = asyncio.get_running_loop().create_future()
 
-        with mock.patch.object(bot_impl.GatewayBot, "join") as join:
-            await bot.close()
+        with mock.patch.object(bot_impl.GatewayBot, "_close") as close:
+            second = asyncio.create_task(bot.close())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not second.done()
 
-        join.assert_awaited_once_with()
-        bot._closed_event.set.assert_not_called()
+            bot._closed_event = None
+            bot._closer.set_result(None)
+            await second
+
+        close.assert_not_called()
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_close_when_the_running_close_was_cancelled(self, bot):
+        closed_event = bot._closed_event = asyncio.Event()
+        closing_event = bot._closing_event = asyncio.Event()
+        closing_event.set()
+        bot._closer = closer = asyncio.get_running_loop().create_future()
+
+        with mock.patch.object(bot_impl.GatewayBot, "_close") as close:
+            second = asyncio.create_task(bot.close())
+            await asyncio.sleep(0)
+            bot._closer = None
+            closer.set_result(None)
+            await second
+
+        close.assert_awaited_once_with(closed_event, closing_event)
+        assert bot._closer is None
 
     @pytest.mark.asyncio
     async def test_close(self, bot, event_manager, event_factory, rest, cache):
-        def null_call(arg):
-            return arg
-
-        class AwaitableMock:
-            def __init__(self, error=None):
-                self._awaited_count = 0
-                self._error = error
-
-            def __await__(self):
-                if False:
-                    yield  # Turns it into a generator
-
-                self._awaited_count += 1
-
-                if self._error:
-                    raise self._error
-
-            def __call__(self):
-                return self
-
-            def assert_awaited_once(self):
-                assert self._awaited_count == 1
-
-        stack = contextlib.ExitStack()
-        stack.enter_context(mock.patch.object(asyncio, "as_completed", side_effect=null_call))
-        ensure_future = stack.enter_context(mock.patch.object(asyncio, "ensure_future", side_effect=null_call))
-        get_running_loop = stack.enter_context(mock.patch.object(asyncio, "get_running_loop"))
-        mock_future = mock.Mock()
-        get_running_loop.return_value.create_future.return_value = mock_future
-
         event_manager.dispatch = mock.AsyncMock()
-        rest.close = AwaitableMock()
-        bot._closed_event = close_event = mock.Mock()
-        bot._closing_event = closing_event = mock.Mock(is_set=mock.Mock(return_value=False))
+        rest.close = mock.AsyncMock()
+        bot._closed_event = closed_event = asyncio.Event()
+        bot._closing_event = closing_event = asyncio.Event()
         error = RuntimeError()
-        shard0 = mock.Mock(id=0, close=AwaitableMock())
-        shard1 = mock.Mock(id=1, close=AwaitableMock(error))
-        shard2 = mock.Mock(id=2, close=AwaitableMock())
+        shard0 = mock.Mock(id=0, is_alive=True, close=mock.AsyncMock())
+        shard1 = mock.Mock(id=1, is_alive=True, close=mock.AsyncMock(side_effect=error))
+        shard2 = mock.Mock(id=2, is_alive=False, close=mock.AsyncMock())
         bot._shards = {0: shard0, 1: shard1, 2: shard2}
 
-        with stack:
+        with mock.patch.object(asyncio.get_running_loop(), "call_exception_handler") as call_exception_handler:
             await bot.close()
 
         # Events and args
-        close_event.set.assert_called_once_with()
+        assert closed_event.is_set()
         assert bot._closed_event is None
-
-        closing_event.set.assert_called_once_with()
+        assert closing_event.is_set()
         assert bot._closing_event is None
+        assert bot._closer is None
 
         # Closing components
-        ensure_future.assert_has_calls(
-            [mock.call(shard0.close()), mock.call(shard1.close()), mock.call(shard2.close()), mock.call(rest.close())]
-        )
-
-        rest.close.assert_awaited_once()
-        shard0.close.assert_awaited_once()
-        shard1.close.assert_awaited_once()
-        shard2.close.assert_awaited_once()
+        shard0.close.assert_awaited_once_with()
+        shard1.close.assert_awaited_once_with()
+        shard2.close.assert_not_called()
+        rest.close.assert_awaited_once_with()
 
         # Error handling
-        get_running_loop.assert_called_once_with()
-        get_running_loop.return_value.call_exception_handler.assert_called_once_with(
-            {"message": "shard 1 raised an exception during shut down", "future": shard1.close(), "exception": error}
+        call_exception_handler.assert_called_once_with(
+            {"message": "shard 1 raised an exception during shut down", "exception": error}
         )
 
         # Clear out maps
@@ -435,6 +432,84 @@ class TestGatewayBot:
                 mock.call(event_factory.deserialize_stopping_event.return_value, return_tasks=True),
                 mock.call(event_factory.deserialize_stopped_event.return_value, return_tasks=True),
             ]
+        )
+
+    @pytest.mark.asyncio
+    async def test_close_when_retried_after_a_cancelled_close(self, bot, event_manager, event_factory, rest):
+        event_manager.dispatch = mock.AsyncMock()
+        rest.is_alive = False
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        bot._closing_event.set()
+        bot._shards = {0: mock.Mock(id=0, is_alive=False)}
+
+        await bot.close()
+
+        assert not bot.is_alive
+        rest.close.assert_not_called()
+        event_manager.dispatch.assert_awaited_once_with(
+            event_factory.deserialize_stopped_event.return_value, return_tasks=True
+        )
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_close_waits_for_the_shards_still_starting(self, bot, event_manager, rest):
+        event_manager.dispatch = mock.AsyncMock()
+        rest.close = mock.AsyncMock()
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        starting = asyncio.get_running_loop().create_future()
+        bot._start_window = (starting,)
+
+        closing = asyncio.create_task(bot.close())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not closing.done()
+
+        starting.set_result(None)
+        await closing
+        assert not bot.is_alive
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_close_retried_after_a_cancellation_in_the_rest_close_waits_for_it(
+        self, bot, event_manager, event_factory, rest
+    ):
+        event_manager.dispatch = mock.AsyncMock()
+        rest_closing = asyncio.Event()
+        rest_release = asyncio.Event()
+        rest_closed = asyncio.Event()
+
+        async def close_rest():
+            rest.is_alive = False
+            rest_closing.set()
+            await rest_release.wait()
+            rest_closed.set()
+
+        rest.is_alive = True
+        rest.close = mock.Mock(side_effect=close_rest)
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+
+        first = asyncio.create_task(bot.close())
+        await rest_closing.wait()
+        first.cancel()
+        await asyncio.wait((first,))
+        assert first.cancelled()
+
+        second = asyncio.create_task(bot.close())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not second.done()
+
+        rest_release.set()
+        await second
+        assert rest_closed.is_set()
+        rest.close.assert_called_once_with()
+        assert not bot.is_alive
+        assert bot._rest_closer is None
+        assert mock.call(event_factory.deserialize_stopped_event.return_value, return_tasks=True) in (
+            event_manager.dispatch.await_args_list
         )
 
     def test_dispatch(self, bot, event_manager):
@@ -454,10 +529,59 @@ class TestGatewayBot:
     @pytest.mark.asyncio
     async def test_join(self, bot, event_manager):
         bot._closed_event = mock.AsyncMock()
+        bot._closing_event = asyncio.Event()
 
         await bot.join()
 
         bot._closed_event.wait.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_join_while_closing_skips_shards_that_are_not_alive(self, bot):
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        bot._closing_event.set()
+        alive = mock.Mock(is_alive=True, join=mock.AsyncMock())
+        closed = mock.Mock(is_alive=False, join=mock.AsyncMock(side_effect=errors.ComponentStateConflictError("")))
+        bot._shards = {0: closed, 1: alive}
+
+        await bot.join()
+
+        alive.join.assert_awaited_once_with()
+        closed.join.assert_not_called()
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_join_when_close_stops_a_shard_before_its_join_runs(self, bot):
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        shard = mock.Mock(is_alive=True, join=mock.AsyncMock(side_effect=errors.ComponentStateConflictError("")))
+        bot._shards = {0: shard}
+
+        joining = asyncio.create_task(bot.join(), eager_start=True)
+        bot._closing_event.set()
+        shard.is_alive = False
+        await joining
+
+        shard.join.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stops", ["before join", "before its join runs"])
+    @hikari_test_helpers.timeout()
+    async def test_join_with_a_shard_closed_while_the_bot_is_not_closing(self, bot, stops):
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        shard = mock.Mock(
+            is_alive=stops == "before its join runs",
+            join=mock.AsyncMock(side_effect=errors.ComponentStateConflictError("inactive shard")),
+        )
+        bot._shards = {0: shard}
+
+        joining = asyncio.create_task(bot.join(), eager_start=True)
+        shard.is_alive = False
+
+        with pytest.raises(errors.ComponentStateConflictError, match="inactive shard"):
+            await joining
 
     @pytest.mark.asyncio
     async def test_join_when_not_running(self, bot, event_manager):
@@ -607,8 +731,11 @@ class TestGatewayBot:
                 startup_window_delay=15,
             )
 
-        loop.run_until_complete.assert_has_calls(
+        loop.create_task.assert_has_calls(
             [mock.call(start_function.return_value), mock.call(join_function.return_value)]
+        )
+        loop.run_until_complete.assert_has_calls(
+            [mock.call(loop.create_task.return_value), mock.call(loop.create_task.return_value)]
         )
         start_function.assert_called_once_with(
             activity=activity,
@@ -624,6 +751,54 @@ class TestGatewayBot:
         handle_interrupts.assert_called_once_with(enabled=False, loop=loop, propagate_interrupts=False)
         handle_interrupts.return_value.assert_used_once()
 
+    def test_run_leaves_the_default_status_to_start(self, bot):
+        stack = contextlib.ExitStack()
+        start_function = stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "start", new=mock.Mock()))
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "join", new=mock.Mock()))
+        stack.enter_context(
+            mock.patch.object(signals, "handle_interrupts", return_value=hikari_test_helpers.ContextManagerMock())
+        )
+        stack.enter_context(mock.patch.object(aio, "get_or_make_loop"))
+
+        with stack:
+            bot.run(close_loop=False, enable_signal_handlers=False)
+
+        assert start_function.call_args.kwargs["status"] is msgspec.UNSET
+
+    def test_run_finishes_the_interrupted_task_before_destroying_the_loop(self, bot, caplog):
+        loop = asyncio.new_event_loop()
+        joins = []
+
+        async def start(**_kwargs):
+            bot._closed_event = asyncio.Event()
+
+        async def join():
+            joins.append(asyncio.current_task())
+            assert bot._closed_event is not None
+            loop.call_soon(signals._raise_interrupt, 2)
+            await bot._closed_event.wait()
+            # Like join() itself, which needs a few more loop steps once the bot is closed
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+        async def close():
+            assert bot._closed_event is not None
+            bot._closed_event.set()
+            bot._closed_event = None
+
+        with (
+            mock.patch.object(bot_impl.GatewayBot, "start", new=mock.Mock(side_effect=start)),
+            mock.patch.object(bot_impl.GatewayBot, "join", new=mock.Mock(side_effect=join)),
+            mock.patch.object(bot_impl.GatewayBot, "close", new=mock.Mock(side_effect=close)),
+            mock.patch.object(aio, "get_or_make_loop", return_value=loop),
+            pytest.raises(errors.HikariInterrupt),
+        ):
+            bot.run(close_loop=True, enable_signal_handlers=False)
+
+        assert loop.is_closed()
+        assert joins[0].done()
+        assert [record.getMessage() for record in caplog.records if "forcefully" in record.getMessage()] == []
+
     @pytest.mark.asyncio
     async def test_start_when_shard_ids_specified_without_shard_count(self, bot):
         with pytest.raises(TypeError, match=r"'shard_ids' must be passed with 'shard_count'"):
@@ -635,6 +810,169 @@ class TestGatewayBot:
 
         with pytest.raises(errors.ComponentStateConflictError):
             await bot.start()
+
+    @pytest.mark.asyncio
+    async def test_start_with_unknown_status_for_bot_token(self, bot, rest, event_manager):
+        with pytest.raises(ValueError, match="only valid for user tokens"):
+            await bot.start(status=presences.Status.UNKNOWN)
+
+        assert not bot.is_alive
+        rest.start.assert_not_called()
+        event_manager.dispatch.assert_not_called()
+
+    def test__handle_rotated_token(self, bot):
+        bot._rest = mock.Mock()
+        order = []
+        bot._rest.set_token.side_effect = lambda token: order.append(("rest", token, bot._token))
+        bot.add_token_refresh_listener(lambda token: order.append(("first", token, bot._token)))
+        bot.add_token_refresh_listener(lambda token: order.append(("second", token, bot._token)))
+
+        bot._handle_rotated_token("new-token")
+
+        assert bot.token == "new-token"
+        assert order == [
+            ("rest", "new-token", "new-token"),
+            ("first", "new-token", "new-token"),
+            ("second", "new-token", "new-token"),
+        ]
+
+    def test__handle_rotated_token_when_listener_raises(self, bot, caplog):
+        bot._rest = mock.Mock()
+        failing = mock.Mock(side_effect=RuntimeError("cannot store new-token"))
+        listener = mock.Mock()
+        bot.add_token_refresh_listener(failing)
+        bot.add_token_refresh_listener(listener)
+
+        with caplog.at_level("DEBUG", logger="cord_mcp.discord.bot"):
+            bot._handle_rotated_token("new-token")
+
+        failing.assert_called_once_with("new-token")
+        listener.assert_called_once_with("new-token")
+        assert "RuntimeError" in caplog.text
+        assert "new-token" not in caplog.text
+
+    def test_add_token_refresh_listener_registers_a_listener_once(self, bot):
+        bot._rest = mock.Mock()
+        listener = mock.Mock()
+        bot.add_token_refresh_listener(listener)
+        bot.add_token_refresh_listener(listener)
+
+        bot._handle_rotated_token("new-token")
+
+        listener.assert_called_once_with("new-token")
+
+    def test_remove_token_refresh_listener(self, bot):
+        bot._rest = mock.Mock()
+        listener = mock.Mock()
+        bot.add_token_refresh_listener(listener)
+        bot.remove_token_refresh_listener(listener)
+        bot.remove_token_refresh_listener(listener)
+
+        bot._handle_rotated_token("new-token")
+
+        listener.assert_not_called()
+
+    @pytest.mark.parametrize("token_type", ["user", "bot"])
+    def test_init_does_not_request_token_rotation(self, token, token_type):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(ux, "init_logging"))
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "print_banner"))
+        stack.enter_context(mock.patch.object(ux, "warn_if_not_optimized"))
+
+        with stack:
+            bot = bot_impl.GatewayBot(token, token_type=token_type)
+
+        assert bot._capabilities == capabilities_.GatewayCapabilities.NONE
+
+    def test_init_for_user_token_honors_explicit_capabilities(self, token):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(ux, "init_logging"))
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "print_banner"))
+        stack.enter_context(mock.patch.object(ux, "warn_if_not_optimized"))
+        requested = capabilities_.GatewayCapabilities.AUTH_TOKEN_REFRESH
+
+        with stack:
+            bot = bot_impl.GatewayBot(token, token_type="user", capabilities=requested)
+
+        assert bot._capabilities == requested
+
+    @pytest.mark.asyncio
+    async def test_start_for_user_token_uses_anonymous_gateway_and_one_shard(
+        self, bot, rest, event_manager, event_factory
+    ):
+        bot._token_type = applications.TokenType.USER
+        bot._is_user = True
+        rest.fetch_gateway_url = mock.AsyncMock(return_value="wss://gateway.discord.gg")
+        rest.fetch_gateway_bot_info = mock.AsyncMock(side_effect=AssertionError("must not be called"))
+        started: list[dict[str, mock.Anything]] = []
+
+        def _mock_start_one_shard(*args, **kwargs):
+            started.append(kwargs)
+            bot._shards[kwargs["shard_id"]] = mock.Mock()
+            return aio.completed_future()
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(bot_impl, "_validate_activity"))
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "_start_one_shard", new=_mock_start_one_shard))
+        stack.enter_context(mock.patch.object(asyncio, "gather"))
+        stack.enter_context(
+            mock.patch.object(asyncio, "Event", return_value=mock.Mock(is_set=mock.Mock(return_value=False)))
+        )
+        stack.enter_context(mock.patch.object(aio, "first_completed"))
+        event_manager.dispatch = mock.AsyncMock()
+
+        with stack:
+            await bot.start(shard_count=99)
+
+        rest.fetch_gateway_url.assert_awaited_once_with()
+        assert len(started) == 1
+        assert started[0]["shard_count"] == 1
+        assert started[0]["url"] == "wss://gateway.discord.gg"
+
+    @pytest.mark.parametrize(
+        ("token_type", "status", "expected"),
+        [
+            (applications.TokenType.USER, None, presences.Status.UNKNOWN),
+            (applications.TokenType.USER, presences.Status.ONLINE, presences.Status.ONLINE),
+            (applications.TokenType.USER, presences.Status.IDLE, presences.Status.IDLE),
+            (applications.TokenType.USER, presences.Status.UNKNOWN, presences.Status.UNKNOWN),
+            (applications.TokenType.BOT, None, presences.Status.ONLINE),
+            (applications.TokenType.BOT, presences.Status.ONLINE, presences.Status.ONLINE),
+            (applications.TokenType.BOT, presences.Status.IDLE, presences.Status.IDLE),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_start_initial_status(self, bot, rest, event_manager, token_type, status, expected):
+        bot._token_type = token_type
+        bot._is_user = token_type is applications.TokenType.USER
+        rest.fetch_gateway_url = mock.AsyncMock(return_value="wss://gateway.discord.gg")
+        rest.fetch_gateway_bot_info = mock.AsyncMock(
+            return_value=mock.Mock(
+                url="wss://gateway.discord.gg",
+                shard_count=1,
+                session_start_limit=mock.Mock(remaining=1, max_concurrency=1, reset_at="now"),
+            )
+        )
+        started: list[dict[str, mock.Anything]] = []
+
+        def _mock_start_one_shard(*args, **kwargs):
+            started.append(kwargs)
+            bot._shards[kwargs["shard_id"]] = mock.Mock()
+            return aio.completed_future()
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "_start_one_shard", new=_mock_start_one_shard))
+        stack.enter_context(mock.patch.object(asyncio, "gather"))
+        stack.enter_context(
+            mock.patch.object(asyncio, "Event", return_value=mock.Mock(is_set=mock.Mock(return_value=False)))
+        )
+        stack.enter_context(mock.patch.object(aio, "first_completed"))
+        event_manager.dispatch = mock.AsyncMock()
+
+        with stack:
+            await bot.start(**({} if status is None else {"status": status}))
+
+        assert [kwargs["status"] for kwargs in started] == [expected]
 
     @pytest.mark.asyncio
     async def test_start(self, bot, rest, event_manager, event_factory):
@@ -652,7 +990,7 @@ class TestGatewayBot:
         shard2 = mock.Mock()
         shards_iter = iter((shard1, shard2))
 
-        mock_start_one_shard = mock.Mock()
+        mock_start_one_shard = mock.Mock(return_value=aio.completed_future())
 
         def _mock_start_one_shard(*args, **kwargs):
             bot._shards[kwargs["shard_id"]] = next(shards_iter)
@@ -662,7 +1000,9 @@ class TestGatewayBot:
         stack.enter_context(mock.patch.object(bot_impl, "_validate_activity"))
         stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "_start_one_shard", new=_mock_start_one_shard))
         gather = stack.enter_context(mock.patch.object(asyncio, "gather"))
-        event = stack.enter_context(mock.patch.object(asyncio, "Event"))
+        event = stack.enter_context(
+            mock.patch.object(asyncio, "Event", return_value=mock.Mock(is_set=mock.Mock(return_value=False)))
+        )
         first_completed = stack.enter_context(
             mock.patch.object(aio, "first_completed", side_effect=[None, TimeoutError, None])
         )
@@ -711,6 +1051,7 @@ class TestGatewayBot:
                     shard_id=i,
                     shard_count=20,
                     url="yourmom.eu",
+                    closing_event=event.return_value,
                 )
                 for i in (2, 10)
             ]
@@ -729,6 +1070,38 @@ class TestGatewayBot:
             ]
         )
         timeout.assert_called_once_with(10)
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_start_when_a_shard_of_the_window_fails_stops_the_others_first(self, bot, rest, event_manager):
+        rest.fetch_gateway_bot_info = mock.AsyncMock(
+            return_value=mock.Mock(
+                url="wss://gateway.discord.gg",
+                shard_count=3,
+                session_start_limit=mock.Mock(remaining=10, max_concurrency=3, reset_at="now"),
+            )
+        )
+        event_manager.dispatch = mock.AsyncMock()
+        stopped = []
+
+        async def _mock_start_one_shard(_self, *, shard_id, **_kwargs):
+            if shard_id == 1:
+                msg = "shard 1 failed"
+                raise RuntimeError(msg)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                stopped.append(shard_id)
+
+        with mock.patch.object(bot_impl.GatewayBot, "_start_one_shard", new=_mock_start_one_shard):
+            starting = asyncio.create_task(bot.start())
+            await asyncio.wait((starting,))
+
+        with pytest.raises(RuntimeError, match="shard 1 failed"):
+            starting.result()
+        assert sorted(stopped) == [0, 2]
+        assert bot._start_window is None
 
     @pytest.mark.asyncio
     async def test_start_when_request_close_mid_startup(self, bot, rest, event_manager, event_factory):
@@ -762,6 +1135,67 @@ class TestGatewayBot:
         start_one_shard.assert_not_called()
 
         first_completed.assert_called_once_with(event.return_value.wait.return_value, shard1.join.return_value)
+
+    @pytest.mark.asyncio
+    async def test_start_when_close_wins_the_last_window_does_not_dispatch_started(
+        self, bot, rest, event_manager, event_factory
+    ):
+        class MockSessionStartLimit:
+            remaining = 10
+            reset_at = "now"
+            max_concurrency = 1
+
+        class MockInfo:
+            url = "yourmom.eu"
+            shard_count = 1
+            session_start_limit = MockSessionStartLimit()
+
+        stack = contextlib.ExitStack()
+        start_one_shard = stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "_start_one_shard"))
+        stack.enter_context(mock.patch.object(aio, "first_completed"))
+        stack.enter_context(
+            mock.patch.object(asyncio, "Event", return_value=mock.Mock(is_set=mock.Mock(side_effect=[False, True])))
+        )
+
+        event_manager.dispatch = mock.AsyncMock()
+        rest.fetch_gateway_bot_info = mock.AsyncMock(return_value=MockInfo())
+
+        with stack:
+            await bot.start()
+
+        start_one_shard.assert_called_once()
+        assert mock.call(event_factory.deserialize_started_event.return_value, return_tasks=True) not in (
+            event_manager.dispatch.await_args_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_start_when_window_timeout_and_close_coincide(self, bot, rest, event_manager, event_factory):
+        class MockSessionStartLimit:
+            remaining = 10
+            reset_at = "now"
+            max_concurrency = 1
+
+        class MockInfo:
+            url = "yourmom.eu"
+            shard_count = 2
+            session_start_limit = MockSessionStartLimit()
+
+        bot._shards = {"1": mock.Mock()}
+
+        stack = contextlib.ExitStack()
+        start_one_shard = stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "_start_one_shard"))
+        stack.enter_context(mock.patch.object(aio, "first_completed", side_effect=TimeoutError))
+        stack.enter_context(
+            mock.patch.object(asyncio, "Event", return_value=mock.Mock(is_set=mock.Mock(return_value=True)))
+        )
+
+        event_manager.dispatch = mock.AsyncMock()
+        rest.fetch_gateway_bot_info = mock.AsyncMock(return_value=MockInfo())
+
+        with stack:
+            await bot.start(shard_ids=(2, 10), shard_count=20)
+
+        start_one_shard.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_start_when_shard_closed_mid_startup(self, bot, rest, event_manager, event_factory):
@@ -884,6 +1318,23 @@ class TestGatewayBot:
         shard2.update_presence.assert_called_once_with(status=status, activity=activity, idle_since=idle_since, afk=afk)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("token_type", [applications.TokenType.BOT, applications.TokenType.USER])
+    async def test_update_presence_with_unknown_status(self, bot, token_type):
+        bot._token_type = token_type
+        bot._is_user = token_type is applications.TokenType.USER
+        shard = mock.Mock(update_presence=mock.AsyncMock())
+        bot._shards = {0: shard}
+
+        with mock.patch.object(bot_impl.GatewayBot, "_check_if_alive"):
+            if bot._is_user:
+                await bot.update_presence(status=presences.Status.UNKNOWN)
+            else:
+                with pytest.raises(ValueError, match="only valid for user tokens"):
+                    await bot.update_presence(status=presences.Status.UNKNOWN)
+
+        assert shard.update_presence.called is bot._is_user
+
+    @pytest.mark.asyncio
     async def test_update_voice_state(self, bot):
         shard = mock.Mock()
         shard.update_voice_state = mock.AsyncMock()
@@ -981,6 +1432,7 @@ class TestGatewayBot:
                 shard_id=1,
                 shard_count=3,
                 url="https://some.website",
+                closing_event=asyncio.Event(),
             )
 
         shard.assert_called_once_with(
@@ -990,6 +1442,7 @@ class TestGatewayBot:
             event_factory=bot._event_factory,
             intents=bot._intents,
             capabilities=bot._capabilities,
+            allowed_guild_ids=bot._allowed_guild_ids,
             initial_activity=activity,
             initial_is_afk=True,
             initial_idle_since=None,
@@ -1000,6 +1453,8 @@ class TestGatewayBot:
             loads=bot._loads,
             dumps=bot._dumps,
             token=bot._token,
+            token_type=bot._token_type,
+            token_refresh_callback=bot._handle_rotated_token,
             url="https://some.website",
         )
         shard_obj.start.assert_awaited_once_with()
@@ -1023,23 +1478,82 @@ class TestGatewayBot:
                     shard_id=1,
                     shard_count=3,
                     url="https://some.website",
+                    closing_event=asyncio.Event(),
                 )
 
         assert bot._shards == {}
         shard_obj.close.assert_not_called()
 
-    @pytest.mark.parametrize("is_alive", [True, False])
     @pytest.mark.asyncio
-    async def test_start_one_shard_when_exception(self, bot, is_alive):
-        activity = object()
-        status = object()
+    async def test_start_one_shard_when_close_requested_while_starting(self, bot):
         bot._shards = {}
+        closing_event = asyncio.Event()
         shard_obj = mock.Mock(
-            is_alive=is_alive, start=mock.AsyncMock(side_effect=RuntimeError("exit in tests")), close=mock.AsyncMock()
+            is_alive=True, start=mock.AsyncMock(side_effect=closing_event.set), close=mock.AsyncMock()
         )
 
         with mock.patch.object(shard_impl, "GatewayShardImpl", return_value=shard_obj):
-            with pytest.raises(RuntimeError, match=r"exit in tests"):
+            await bot._start_one_shard(
+                activity=None,
+                afk=False,
+                idle_since=None,
+                status=presences.Status.ONLINE,
+                large_threshold=250,
+                shard_id=1,
+                shard_count=3,
+                url="https://some.website",
+                closing_event=closing_event,
+            )
+
+        shard_obj.close.assert_awaited_once_with()
+        assert bot._shards == {}
+
+    @pytest.mark.asyncio
+    @hikari_test_helpers.timeout()
+    async def test_start_one_shard_closes_the_shard_when_cancelled_right_after_close_was_requested(self, bot):
+        bot._shards = {}
+        closing_event = asyncio.Event()
+        task: asyncio.Task[None] | None = None
+
+        def start() -> None:
+            closing_event.set()
+            assert task is not None
+            # bot.start() cancels the startup window in the same loop step.
+            task.cancel()
+
+        shard_obj = mock.Mock(is_alive=True, start=mock.AsyncMock(side_effect=start), close=mock.AsyncMock())
+
+        with mock.patch.object(shard_impl, "GatewayShardImpl", return_value=shard_obj):
+            task = asyncio.create_task(
+                bot._start_one_shard(
+                    activity=None,
+                    afk=False,
+                    idle_since=None,
+                    status=presences.Status.ONLINE,
+                    large_threshold=250,
+                    shard_id=1,
+                    shard_count=3,
+                    url="https://some.website",
+                    closing_event=closing_event,
+                )
+            )
+            await asyncio.wait((task,))
+
+        assert task.cancelled()
+        shard_obj.close.assert_awaited_once_with()
+        assert bot._shards == {}
+
+    @pytest.mark.parametrize("is_alive", [True, False])
+    @pytest.mark.parametrize("exception", [RuntimeError("exit in tests"), asyncio.CancelledError("exit in tests")])
+    @pytest.mark.asyncio
+    async def test_start_one_shard_when_exception(self, bot, is_alive, exception):
+        activity = object()
+        status = object()
+        bot._shards = {}
+        shard_obj = mock.Mock(is_alive=is_alive, start=mock.AsyncMock(side_effect=exception), close=mock.AsyncMock())
+
+        with mock.patch.object(shard_impl, "GatewayShardImpl", return_value=shard_obj):
+            with pytest.raises(type(exception), match=r"exit in tests"):
                 await bot._start_one_shard(
                     activity=activity,
                     afk=True,
@@ -1049,6 +1563,7 @@ class TestGatewayBot:
                     shard_id=1,
                     shard_count=3,
                     url="https://some.website",
+                    closing_event=asyncio.Event(),
                 )
 
         assert bot._shards == {}
