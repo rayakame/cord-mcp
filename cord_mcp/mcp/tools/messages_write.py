@@ -260,7 +260,17 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         guild_id = await engine.ensure_channel_access(cid)
 
         stored_existing = await engine.store.get_message(int(mid)) if engine.store.is_open else None
-        if engine.token_type in ("user", "bearer"):
+        flags_only = (
+            suppress_embeds is not None
+            and content is None
+            and not clear_content
+            and embeds is None
+            and not clear_embeds
+            and components is None
+            and not clear_components
+            and attachments is None
+        )
+        if engine.token_type in ("user", "bearer") and not flags_only:
             me = engine.me or await engine.rest.fetch_my_user()
             existing_author_id = (
                 stored_existing.author_id

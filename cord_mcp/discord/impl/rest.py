@@ -33,6 +33,7 @@ import contextlib
 import csv
 import datetime
 import functools
+import hashlib
 import http
 import io
 import logging
@@ -340,7 +341,7 @@ class RESTApp(traits.ExecutorAware):
         )
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def _parse_retry_after(raw: str | None) -> float | None:
     if not raw:
         return None
@@ -358,6 +359,13 @@ def _local_timezone() -> str:
         with open("/etc/timezone", encoding="utf-8") as file:
             timezone = file.read().strip()
     except OSError:
+        try:
+            target = os.readlink("/etc/localtime")
+        except OSError:
+            return "UTC"
+        marker = "/zoneinfo/"
+        if marker in target:
+            return target.split(marker, 1)[1]
         return "UTC"
     return timezone if timezone and "/" in timezone and not timezone.startswith("/") else "UTC"
 
@@ -531,6 +539,7 @@ class RESTClientImpl(rest_api.RESTClient):
     """Implementation of the V10-compatible Discord HTTP API."""
 
     __slots__ = (
+        "_bucket_auth_key",
         "_bucket_manager",
         "_bucket_manager_owner",
         "_cache",
@@ -606,6 +615,7 @@ class RESTClientImpl(rest_api.RESTClient):
             else bucket_manager
         )
         self._bucket_manager_owner = bucket_manager_owner
+        self._bucket_auth_key = "user"
         self._client_session = client_session
         self._client_session_owner = client_session_owner
         self._close_event: asyncio.Event | None = None
@@ -622,6 +632,8 @@ class RESTClientImpl(rest_api.RESTClient):
                 raise ValueError(msg)
 
             resolved_token_type = applications.TokenType(token_type.title())
+            if resolved_token_type in (applications.TokenType.USER, applications.TokenType.BEARER):
+                self._bucket_auth_key = f"user:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
             self._token = (
                 token if resolved_token_type == applications.TokenType.USER else f"{token_type.title()} {token}"
             )
@@ -869,7 +881,7 @@ class RESTClientImpl(rest_api.RESTClient):
 
         if auth is msgspec.UNSET:
             auth = self._token
-        bucket_auth = "user" if self._token_type is applications.TokenType.USER and auth == self._token else auth
+        bucket_auth = self._bucket_auth_key if auth == self._token else auth
 
         if auth:
             headers[_AUTHORIZATION_HEADER] = auth

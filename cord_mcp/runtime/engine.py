@@ -69,7 +69,7 @@ from cord_mcp.runtime.converters import (
 from cord_mcp.runtime.serializers import serialize_user
 from cord_mcp.store.message_store import MessageStore
 from cord_mcp.store.models import StoredMessage
-from cord_mcp.token import ResolvedTokenType, resolve_token_type
+from cord_mcp.token import ResolvedTokenType, TokenResolutionError, resolve_token_type
 
 __all__ = ["BackfillMode", "BackfillReport", "CordMCPEngine", "DisallowedIntentsError", "parse_intent_candidates"]
 
@@ -399,11 +399,18 @@ class CordMCPEngine:
                     if injected_type in (TokenType.USER, TokenType.BEARER):
                         self._token_type = cast("ResolvedTokenType", str(injected_type).lower())
                 if self._token_type is None:
-                    if self._config.startup_sync_timeout > 0:
-                        async with asyncio.timeout(self._config.startup_sync_timeout):
+                    try:
+                        if self._config.startup_sync_timeout > 0:
+                            async with asyncio.timeout(self._config.startup_sync_timeout):
+                                self._token_type = await resolve_token_type(self._config.token, self._config.token_type)
+                        else:
                             self._token_type = await resolve_token_type(self._config.token, self._config.token_type)
-                    else:
-                        self._token_type = await resolve_token_type(self._config.token, self._config.token_type)
+                    except (TokenResolutionError, TimeoutError) as exc:
+                        self._token_type = "bot"
+                        logger.warning(
+                            "could not detect the token type (%s); falling back to bot. Pass --token-type to skip the probe",
+                            exc,
+                        )
                 if self._token_type == "bearer" and self._mode == "gateway":
                     logger.warning("OAuth2 bearer tokens cannot use the Gateway; falling back to REST mode")
                     self._mode = "rest"
@@ -508,8 +515,21 @@ class CordMCPEngine:
                         await bot_rest.close()
             raise
 
+    def _wire_token_refresh(self, bot: GatewayBot) -> None:
+        def _callback(token: str) -> None:
+            bot._token = token  # pyright: ignore[reportPrivateUsage]
+            bot.rest.set_token(token)
+            if self._rest_client is not None and self._rest_client is not bot.rest:
+                self._rest_client.set_token(token)
+            logger.info("Discord rotated the auth token; using the new token for this session")
+
+        bot._on_token_refresh = _callback  # pyright: ignore[reportPrivateUsage]
+
     async def _start_user_gateway(self) -> None:
         bot = self._create_gateway_bot(Intents.ALL)
+        self._wire_token_refresh(bot)
+        if isinstance(self._rest_client, RESTClientImpl):
+            self._retag_rest_client(self._rest_client)
         self._register_gateway_listeners(bot)
         await self._start_bot(bot)
 
@@ -526,6 +546,9 @@ class CordMCPEngine:
 
         for idx, candidate in enumerate(candidates):
             bot = self._create_gateway_bot(candidate)
+            self._wire_token_refresh(bot)
+            if isinstance(self._rest_client, RESTClientImpl):
+                self._retag_rest_client(self._rest_client)
             self._register_gateway_listeners(bot)
             try:
                 await self._start_bot(bot)

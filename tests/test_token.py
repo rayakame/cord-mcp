@@ -44,11 +44,6 @@ class FakeSession:
 def properties(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", raising=False)
 
-    async def _get() -> Any:
-        return type("Props", (), {"user_agent": "UA", "encoded_super_properties": "e30="})()
-
-    monkeypatch.setattr(token_module, "get_client_properties", _get)
-
 
 async def test_resolve_token_type_when_configured() -> None:
     assert await token_module.resolve_token_type("token", "bot") == "bot"
@@ -91,7 +86,8 @@ async def test_resolve_token_type_prefers_bot(monkeypatch: pytest.MonkeyPatch, p
 
     assert await token_module.resolve_token_type("a.b.c", "auto") == "bot"
     assert sessions[0].authorizations == ["Bot a.b.c"]
-    assert sessions[0].headers == {"User-Agent": "UA", "X-Super-Properties": "e30="}
+    assert "Chrome/" in sessions[0].headers["User-Agent"]
+    assert "X-Super-Properties" not in sessions[0].headers
 
 
 async def test_resolve_token_type_falls_back_to_raw_user_token(

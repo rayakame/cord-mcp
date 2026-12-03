@@ -162,6 +162,7 @@ from cord_mcp.runtime import (
     serialize_webhook,
 )
 from cord_mcp.store import SearchQuery
+from cord_mcp.token import TokenResolutionError
 
 # Large 64-bit Snowflakes (> 2**53 JS MAX_SAFE_INTEGER = 9_007_199_254_740_991)
 GUILD_ID = 1_234_567_890_123_456_789
@@ -1491,6 +1492,19 @@ async def test_engine_sets_client_data_dir_from_database(tmp_path, monkeypatch) 
 
     assert client_properties._data_dir == db.parent
     await engine.close()
+
+
+async def test_auto_probe_failure_falls_back_to_bot(monkeypatch: pytest.MonkeyPatch) -> None:
+    rest_mock = MagicMock()
+    rest_mock.fetch_my_user = AsyncMock(return_value=_make_own_user())
+    monkeypatch.setattr(
+        "cord_mcp.runtime.engine.resolve_token_type",
+        AsyncMock(side_effect=TokenResolutionError("offline")),
+    )
+
+    cfg = CordMCPConfig(token="a.b.c", mode="rest", db_path=":memory:")
+    async with CordMCPEngine(cfg, rest_client=rest_mock) as engine:
+        assert engine.token_type == "bot"
 
 
 async def test_engine_cache_first_reads_rest_fallback_and_permissions() -> None:

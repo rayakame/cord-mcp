@@ -304,6 +304,7 @@ class GatewayBot(traits.GatewayBotAware):
         "_intents",
         "_is_user",
         "_loads",
+        "_on_token_refresh",
         "_proxy_settings",
         "_rest",
         "_shards",
@@ -356,6 +357,7 @@ class GatewayBot(traits.GatewayBotAware):
         self._token = token.strip()
         self._token_type = applications.TokenType(token_type.title())
         self._is_user = self._token_type is applications.TokenType.USER
+        self._on_token_refresh: typing.Callable[[str], None] = self._handle_rotated_token
         self._allowed_guild_ids = allowed_guild_ids
         if self._is_user:
             self._capabilities |= capabilities_.GatewayCapabilities.AUTH_TOKEN_REFRESH
@@ -423,7 +425,7 @@ class GatewayBot(traits.GatewayBotAware):
         """Current token, which may have been rotated by Discord since startup."""
         return self._token
 
-    def _on_token_refresh(self, token: str) -> None:
+    def _handle_rotated_token(self, token: str) -> None:
         self._token = token
         self._rest.set_token(token)
         _LOGGER.info("Discord rotated the auth token; using the new token for this session")

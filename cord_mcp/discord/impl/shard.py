@@ -26,6 +26,7 @@ __all__: typing.Sequence[str] = ("GatewayShardImpl",)
 
 import asyncio
 import contextlib
+import json
 import logging
 import platform
 import re
@@ -798,26 +799,40 @@ class GatewayShardImpl(shard.GatewayShard):
 
     def add_guild_subscription(self, guild_id: str) -> None:
         """Subscribe to a guild joined while the session is running."""
-        if self._token_type is not applications.TokenType.USER or guild_id in self._guild_ids:
+        if self._token_type is not applications.TokenType.USER or guild_id in self._guild_ids or not self.is_alive:
             return
         self._guild_ids = (*self._guild_ids, guild_id)
         self._schedule_guild_subscriptions()
 
-    async def _subscribe_guilds(self, guild_ids: typing.Sequence[str]) -> None:
+    async def _subscribe_guilds(self, guild_ids: typing.Sequence[str], retries: int = 0) -> None:
         # User sessions receive almost no guild events until they subscribe; bots get this from intents.
-        for offset in range(0, len(guild_ids), 60):
-            subscriptions: dict[str, typing.Any] = {
-                guild_id: {
-                    "typing": True,
-                    "threads": True,
-                    "activities": True,
-                    "member_updates": True,
-                    "thread_member_lists": [],
-                    "members": [],
-                    "channels": {},
-                }
-                for guild_id in guild_ids[offset : offset + 60]
+        if not guild_ids or not self.is_alive:
+            return
+        batches: list[dict[str, typing.Any]] = []
+        current: dict[str, typing.Any] = {}
+        for guild_id in guild_ids:
+            current[guild_id] = {
+                "typing": True,
+                "threads": True,
+                "activities": True,
+                "member_updates": True,
+                "thread_member_lists": [],
+                "members": [],
+                "channels": {},
             }
+            if len(json.dumps({"subscriptions": current}, separators=(",", ":"))) > 4000:
+                last_id = next(reversed(current))
+                last = current.pop(last_id)
+                batches.append(current)
+                current = {last_id: last}
+        if current:
+            batches.append(current)
+
+        sent = 0
+        for subscriptions in batches:
+            sent += len(subscriptions)
+            if sent < len(guild_ids):
+                await asyncio.sleep(0.2)
             for attempt in range(2):
                 try:
                     await self._send_json({_OP: _GUILD_SUBSCRIPTIONS_BULK, _D: {"subscriptions": subscriptions}})
@@ -825,15 +840,16 @@ class GatewayShardImpl(shard.GatewayShard):
                 except Exception as exc:
                     self._logger.debug("failed to send guild subscriptions: %s", exc)
                     if attempt == 1:
-                        remaining = guild_ids[offset:]
-                        if remaining:
+                        remaining = guild_ids[sent - len(subscriptions) :]
+                        if remaining and retries < 3:
                             self._guild_subscriptions_task = asyncio.create_task(
-                                self._subscribe_guilds(remaining), name=f"guild subscriptions retry (shard {self.id})"
+                                self._subscribe_guilds(remaining, retries + 1),
+                                name=f"guild subscriptions retry (shard {self.id})",
                             )
+                        elif remaining:
+                            self._logger.warning("gave up sending guild subscriptions for %s guilds", len(remaining))
                         return
                     await asyncio.sleep(1.0)
-            if offset + 60 < len(guild_ids):
-                await asyncio.sleep(0.5)
 
     async def _poll_events(self) -> None:
         assert self._ws is not None

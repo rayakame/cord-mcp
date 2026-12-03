@@ -8,7 +8,6 @@ import typing
 
 import aiohttp
 
-from cord_mcp.discord.impl.client_properties import get_client_properties
 from cord_mcp.discord.urls import REST_API_URL
 
 __all__: typing.Sequence[str] = ("ResolvedTokenType", "TokenResolutionError", "TokenTypeSetting", "resolve_token_type")
@@ -16,7 +15,7 @@ __all__: typing.Sequence[str] = ("ResolvedTokenType", "TokenResolutionError", "T
 type ResolvedTokenType = typing.Literal["bot", "user", "bearer"]
 type TokenTypeSetting = typing.Literal["auto", "bot", "user", "bearer"]
 
-_TIMEOUT: typing.Final[float] = 10.0
+_TIMEOUT: typing.Final[float] = 5.0
 _MAX_429_RETRIES: typing.Final[int] = 1
 _MAX_PROBE_WAIT: typing.Final[float] = 10.0
 
@@ -34,10 +33,11 @@ async def resolve_token_type(token: str, configured: TokenTypeSetting = "auto") 
     if os.environ.get("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}:
         return "bot"
 
-    properties = await get_client_properties()
     headers = {
-        "User-Agent": properties.user_agent,
-        "X-Super-Properties": properties.encoded_super_properties,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+        )
     }
     timeout = aiohttp.ClientTimeout(total=_TIMEOUT)
     attempts: list[tuple[str, typing.Literal["bearer"] | None]] = [(f"Bot {token}", None), (token, None)]
@@ -57,12 +57,19 @@ async def resolve_token_type(token: str, configured: TokenTypeSetting = "auto") 
                         if response.status == 200:
                             if fixed_type is not None:
                                 return fixed_type
-                            payload = typing.cast("dict[str, typing.Any]", await response.json())
+                            try:
+                                payload = typing.cast("dict[str, typing.Any]", await response.json())
+                            except ValueError:
+                                inconclusive_status = response.status
+                                break
                             return "bot" if payload.get("bot") is True else "user"
 
                         if response.status == 429 and attempt < _MAX_429_RETRIES:
-                            body = typing.cast("dict[str, typing.Any]", await response.json(content_type=None))
-                            retry_after = float(body.get("retry_after", 1.0))
+                            try:
+                                body = typing.cast("dict[str, typing.Any]", await response.json(content_type=None))
+                                retry_after = float(body.get("retry_after", 1.0))
+                            except ValueError, TypeError:
+                                retry_after = 1.0
                             if retry_after > _MAX_PROBE_WAIT:
                                 msg = (
                                     f"Discord rate limited the token probe for {retry_after:.0f}s. "

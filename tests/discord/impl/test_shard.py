@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import datetime
 import itertools
+import json
 import platform
 import re
 from compression import zstd
@@ -1045,6 +1046,7 @@ class TestGatewayShardImplAsync:
         schedule.assert_not_called()
 
     async def test_add_guild_subscription_appends_and_schedules(self, client, monkeypatch):
+        client._keep_alive_task = mock.Mock()
         schedule = mock.Mock()
         monkeypatch.setattr(shard.GatewayShardImpl, "_schedule_guild_subscriptions", schedule)
         client._token_type = applications.TokenType.USER
@@ -1087,6 +1089,7 @@ class TestGatewayShardImplAsync:
         get_properties.assert_awaited_once_with()
 
     async def test__subscribe_guilds(self, client, monkeypatch):
+        client._keep_alive_task = mock.Mock()
         guild_ids = [str(index) for index in range(200)]
         send_json = mock.AsyncMock()
         monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
@@ -1094,10 +1097,12 @@ class TestGatewayShardImplAsync:
         with mock.patch.object(asyncio, "sleep", new=mock.AsyncMock()) as sleep:
             await client._subscribe_guilds(guild_ids)
 
-        assert send_json.await_count == 4
-        first_payload = send_json.await_args_list[0].args[0]
+        assert send_json.await_count >= 4
+        payloads = [call.args[0] for call in send_json.await_args_list]
+        assert sum(len(payload["d"]["subscriptions"]) for payload in payloads) == 200
+        assert all(len(json.dumps(payload, separators=(",", ":"))) <= 4_100 for payload in payloads)
+        first_payload = payloads[0]
         assert first_payload["op"] == 37
-        assert len(first_payload["d"]["subscriptions"]) == 60
         assert first_payload["d"]["subscriptions"]["0"] == {
             "typing": True,
             "threads": True,
@@ -1107,9 +1112,10 @@ class TestGatewayShardImplAsync:
             "members": [],
             "channels": {},
         }
-        assert sleep.await_count == 3
+        assert sleep.await_count == len(payloads) - 1
 
     async def test__subscribe_guilds_when_send_fails(self, client, monkeypatch, caplog):
+        client._keep_alive_task = mock.Mock()
         send_json = mock.AsyncMock(side_effect=RuntimeError("closed"))
         monkeypatch.setattr(shard.GatewayShardImpl, "_send_json", send_json)
         sleep = mock.AsyncMock()
@@ -1119,7 +1125,8 @@ class TestGatewayShardImplAsync:
             await client._subscribe_guilds([str(index) for index in range(200)])
 
         assert send_json.await_count == 2
-        sleep.assert_awaited_once_with(1.0)
+        assert sleep.await_args_list[0].args == (0.2,)
+        assert sleep.await_args_list[1].args == (1.0,)
         assert "failed to send guild subscriptions: closed" in caplog.text
 
     async def test_update_presence(self, client):

@@ -121,13 +121,39 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(shard_events.ShardReadyEvent, config.CacheComponents.ME)
     def on_ready(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#ready for more info."""
-        # TODO: cache unavailable guilds on startup, I didn't bother for the time being.
         event = self._event_factory.deserialize_ready_event(shard, payload)
 
         if self._cache:
             self._cache.update_me(event.my_user)
+            self._cache_ready_guilds(shard, payload)
 
         self.dispatch(event)
+
+    def _cache_ready_guilds(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
+        # User sessions deliver their guilds in READY; bots get individual GUILD_CREATE events instead.
+        if not self._cache or not self._cache_enabled_for(config.CacheComponents.GUILDS):
+            return
+
+        for guild_payload in payload.get("guilds", []):
+            if "roles" not in guild_payload:
+                continue
+
+            gd = guilds.deserialize_gateway_guild(guild_payload, user_id=shard.get_user_id())
+            self._cache.update_guild(gd.guild)
+            self._cache.clear_guild_channels_for_guild(gd.guild.id)
+            for channel in (gd.channels or {}).values():
+                self._cache.set_guild_channel(channel)
+            self._cache.clear_roles_for_guild(gd.guild.id)
+            for role in (gd.roles or {}).values():
+                self._cache.set_role(role)
+            if self._cache_enabled_for(config.CacheComponents.MEMBERS) and not self._cache.settings.only_my_member:
+                self._cache.clear_members_for_guild(gd.guild.id)
+                for member in (gd.members or {}).values():
+                    self._cache.set_member(member)
+            if self._cache_enabled_for(config.CacheComponents.GUILD_THREADS):
+                self._cache.clear_threads_for_guild(gd.guild.id)
+                for thread in (gd.threads or {}).values():
+                    self._cache.set_thread(thread)
 
     @event_manager_base.filtered(shard_events.ShardResumedEvent)
     def on_resumed(self, shard: gateway_shard.GatewayShard, _: data_binding.JSONObject) -> None:
@@ -821,6 +847,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(guild_events.PresenceUpdateEvent, config.CacheComponents.PRESENCES)
     def on_presence_update(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#presence-update for more info."""
+        if "guild_id" not in payload:
+            return
+
         old: presences_.MemberPresence | None = None
 
         if self._cache:
@@ -857,6 +886,9 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     @event_manager_base.filtered(voice_events.VoiceStateUpdateEvent, config.CacheComponents.VOICE_STATES)
     def on_voice_state_update(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#voice-state-update for more info."""
+        if "guild_id" not in payload:
+            return
+
         old: voices.VoiceState | None = None
         if self._cache:
             old = self._cache.get_voice_state(

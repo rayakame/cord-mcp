@@ -369,6 +369,23 @@ async def test_end_poll_user_token_checks_author(
     assert own["id"] == str(MSG_POLL_ID)
 
 
+async def test_edit_message_user_token_allows_flag_only_foreign(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "suppress_embeds": True},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.fetch_message.assert_not_called()
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
 async def test_channels_crud_reorder_and_permission_overwrites(
     mcp_client: MCPTestClient, engine: CordMCPEngine, spec_rest_client: Any
 ) -> None:

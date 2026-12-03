@@ -105,6 +105,15 @@ class TestEventManagerImpl:
         event_factory.deserialize_ready_event.assert_called_once_with(shard, payload)
         event_manager_impl.dispatch.assert_called_once_with(event)
 
+    def test_on_ready_caches_ready_guilds(self, event_manager_impl, shard, event_factory, deserialize_gateway_guild):
+        guild = mock.Mock(id=1)
+        deserialize_gateway_guild.return_value = mock.Mock(guild=guild, channels={}, roles={}, members={}, threads={})
+        event_factory.deserialize_ready_event.return_value = mock.Mock(my_user=mock.Mock())
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": {}}]})
+
+        event_manager_impl._cache.update_guild.assert_called_once_with(guild)
+
     def test_on_ready_stateless(self, stateless_event_manager_impl, shard, event_factory):
         payload = {}
 
@@ -1450,6 +1459,16 @@ class TestEventManagerImpl:
 
         event_factory.deserialize_message_reaction_remove_emoji_event.assert_called_once_with(shard, payload)
         event_manager_impl.dispatch.assert_called_once_with(event)
+
+    def test_on_presence_update_without_guild_id(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_presence_update(shard, {"user": {"id": "1"}})
+
+        event_factory.deserialize_presence_update_event.assert_not_called()
+
+    def test_on_voice_state_update_without_guild_id(self, event_manager_impl, shard, event_factory):
+        event_manager_impl.on_voice_state_update(shard, {"user_id": "1"})
+
+        event_factory.deserialize_voice_state_update_event.assert_not_called()
 
     def test_on_presence_update_stateful_update(self, event_manager_impl, shard, event_factory):
         payload = {"user": {"id": 123}, "guild_id": 456}

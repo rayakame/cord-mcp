@@ -250,6 +250,6 @@ async def get_client_properties() -> ClientProperties:
                 _cached_at = time.monotonic() - (_CACHE_TTL - 300 if total_failure else 0)
             else:
                 _cached = _build(build_number, browser_version)
-                _cached_at = time.monotonic()
+                _cached_at = time.monotonic() - (_CACHE_TTL - 300 if total_failure else 0)
     assert _cached is not None
     return _cached

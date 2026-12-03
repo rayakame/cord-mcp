@@ -136,7 +136,7 @@ User tokens make the server act as your own account instead of a bot. This is un
 > Use `--token-type bot` for bot deployments. It skips the probe and keeps startup working when Discord is unreachable.
 
 ```sh
-cord-mcp serve --token "$DISCORD_USER_TOKEN" --token-type user
+DISCORD_TOKEN="$DISCORD_USER_TOKEN" cord-mcp serve --token-type user
 ```
 
 What the server does for user tokens:

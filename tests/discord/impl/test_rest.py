@@ -2065,6 +2065,24 @@ class TestRESTClientImplAsync:
         _, kwargs = rest_client._client_session.request.call_args_list[0]
         assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "token"
 
+    async def test_user_clients_get_distinct_bucket_keys(self):
+        def _client(token: str):
+            return rest.RESTClientImpl(
+                cache=None,
+                http_settings=mock.Mock(),
+                max_rate_limit=float("inf"),
+                proxy_settings=mock.Mock(),
+                token=token,
+                token_type="user",
+                rest_url=None,
+                executor=None,
+            )
+
+        first = _client("first-token")
+        second = _client("second-token")
+
+        assert first._bucket_auth_key != second._bucket_auth_key
+
     async def test_apply_safe_defaults_keeps_explicit_max_rate_limit(self):
         client = rest.RESTClientImpl(
             cache=None,
@@ -2211,13 +2229,16 @@ class TestRESTClientImplAsync:
         assert rest_client._client_session.request.call_count == 1
 
     @hikari_test_helpers.timeout()
-    async def test_request_when_user_token_sets_browser_headers(self, rest_client, exit_exception, monkeypatch):
+    async def test_request_when_user_token_sets_browser_headers(
+        self, rest_client, exit_exception, monkeypatch, tmp_path
+    ):
         route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
         rest_client._client_session.request.side_effect = exit_exception
         rest_client._token = "token"
         rest_client._token_type = applications.TokenType.USER
         monkeypatch.setenv("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", "1")
         monkeypatch.setattr(rest.client_properties_impl, "_cached", None)
+        monkeypatch.setattr(rest.client_properties_impl, "_data_dir", tmp_path)
 
         with pytest.raises(exit_exception):
             await rest_client._request(route)
