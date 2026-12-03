@@ -419,6 +419,33 @@ async def test_edit_message_user_token_defers_to_discord_when_the_author_lookup_
     spec_rest_client.edit_message.assert_awaited_once()
 
 
+async def test_edit_message_user_token_defers_to_discord_when_the_account_lookup_is_rate_limited(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    engine._me = None
+    spec_rest_client.fetch_my_user.side_effect = RateLimitTooLongError(
+        route=routes.GET_MY_USER.compile(),
+        is_global=False,
+        retry_after=1200.0,
+        max_retry_after=900.0,
+        reset_at=0.0,
+        limit=None,
+        period=None,
+    )
+    spec_rest_client.fetch_message.side_effect = AsyncMock(return_value=make_message(author=make_user()))
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
 async def test_end_poll_user_token_leaves_unreadable_authors_to_discord(
     mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
 ) -> None:

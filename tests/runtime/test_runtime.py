@@ -1622,6 +1622,35 @@ async def test_injected_user_bot_of_another_account_never_hands_its_token_to_the
     separate_rest.set_token.assert_not_called()
 
 
+async def test_rest_account_comes_from_a_separate_injected_rest_client() -> None:
+    gateway_account = _make_own_user(111111111111111111, "gateway")
+    rest_account = _make_own_user(222222222222222222, "rest")
+    separate_rest = MagicMock()
+    separate_rest.fetch_my_user = AsyncMock(return_value=rest_account)
+    bot = FakeGatewayBot(rest=MagicMock(), cache=FakeCache(), me=gateway_account, token_type=TokenType.USER)
+
+    cfg = CordMCPConfig(token="a.b.c", token_type="user", mode="gateway", db_path=":memory:")
+    async with CordMCPEngine(cfg, rest_client=separate_rest, gateway_bot=bot) as engine:  # type: ignore[arg-type]
+        assert engine.me == gateway_account
+        assert await engine.rest_account() == rest_account
+        assert await engine.rest_account() == rest_account
+
+    separate_rest.fetch_my_user.assert_awaited_once_with()
+
+
+async def test_rest_account_is_the_engine_account_without_a_separate_rest_client() -> None:
+    account = _make_own_user(111111111111111111, "account")
+    rest = MagicMock()
+    rest.fetch_my_user = AsyncMock(return_value=account)
+    bot = FakeGatewayBot(rest=rest, cache=FakeCache(), me=account, token_type=TokenType.USER)
+
+    cfg = CordMCPConfig(token="a.b.c", token_type="user", mode="gateway", db_path=":memory:")
+    async with CordMCPEngine(cfg, gateway_bot=bot) as engine:  # type: ignore[arg-type]
+        assert await engine.rest_account() == account
+
+    rest.fetch_my_user.assert_not_awaited()
+
+
 async def test_injected_user_bot_keeps_one_rotation_listener_across_restarts() -> None:
     rest = MagicMock()
     rest.fetch_my_user = AsyncMock(return_value=_make_own_user())

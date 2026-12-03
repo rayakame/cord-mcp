@@ -31,6 +31,7 @@ from cord_mcp.discord.errors import (
     ForbiddenError,
     GatewayServerClosedConnectionError,
     NotFoundError,
+    RateLimitTooLongError,
     ShardCloseCode,
     UnauthorizedError,
 )
@@ -305,6 +306,7 @@ class CordMCPEngine:
         "_reprobe_task",
         "_rest_app",
         "_rest_client",
+        "_rest_me",
         "_retired_rest",
         "_started",
         "_started_injected_rest",
@@ -348,6 +350,7 @@ class CordMCPEngine:
             self._rest_client = self._bot.rest
 
         self._me: OwnUser | None = None
+        self._rest_me: OwnUser | None = None
         self._mode: ConnectionMode = config.mode
         self._token_type: ResolvedTokenType | None = None
         self._token_type_error: TokenResolutionError | None = None
@@ -407,6 +410,20 @@ class CordMCPEngine:
                 self._me = bot_me
                 return bot_me
         return None
+
+    async def rest_account(self) -> OwnUser | None:
+        """Return the account REST requests act as, or `None` while Discord rate-limits looking it up."""
+        if self._rest_me is not None:
+            return self._rest_me
+        # A separately injected REST client may belong to another account than the Gateway session.
+        shares_session = self._bot is None or self._rest_client is getattr(self._bot, "rest", None)
+        if shares_session and self.me is not None:
+            return self.me
+        try:
+            self._rest_me = await self.rest.fetch_my_user()
+        except RateLimitTooLongError:
+            return None
+        return self._rest_me
 
     @property
     def is_gateway_ready(self) -> bool:
@@ -672,6 +689,7 @@ class CordMCPEngine:
             token_type,
         )
         self._me = None
+        self._rest_me = None
         with contextlib.suppress(Exception):
             self._me = await client.fetch_my_user()
 
@@ -834,6 +852,7 @@ class CordMCPEngine:
 
         self._gateway_ready = False
         self._me = None
+        self._rest_me = None
         self._release_data_dir()
         self._mode = self._config.mode
         self._token_type = None

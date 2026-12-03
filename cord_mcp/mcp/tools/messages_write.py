@@ -290,9 +290,9 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
             and attachments is None
         )
         if engine.token_type in ("user", "bearer") and not flags_only:
-            me = engine.me or await engine.rest.fetch_my_user()
-            existing_author_id = await _known_author_id(engine, stored_existing, cid, mid)
-            if existing_author_id is not None and existing_author_id != me.id:
+            me = await engine.rest_account()
+            existing_author_id = await _known_author_id(engine, stored_existing, cid, mid) if me else None
+            if me is not None and existing_author_id is not None and existing_author_id != me.id:
                 msg = f"{_token_label(engine)} can only edit messages authored by the authenticated account."
                 raise ValueError(msg)
         existing_is_v2 = bool(
@@ -520,10 +520,10 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         guild_id = await engine.ensure_channel_access(cid)
 
         if engine.token_type in ("user", "bearer"):
-            me = engine.me or await engine.rest.fetch_my_user()
+            me = await engine.rest_account()
             stored = await engine.store.get_message(int(mid)) if engine.store.is_open else None
-            author_id = await _known_author_id(engine, stored, cid, mid)
-            if author_id is not None and author_id != me.id:
+            author_id = await _known_author_id(engine, stored, cid, mid) if me else None
+            if me is not None and author_id is not None and author_id != me.id:
                 msg = f"{_token_label(engine)} can only end polls on messages authored by the authenticated account."
                 raise ValueError(msg)
 
