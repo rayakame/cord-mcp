@@ -2082,6 +2082,19 @@ class TestRESTClientImplAsync:
 
         assert client._bucket_manager.max_rate_limit == 10.0
 
+    async def test_pace_request_rechecks_after_late_wakeup(self, rest_client, monkeypatch):
+        rest_client._min_request_interval = 0.05
+        rest_client._last_request_at = 100.0
+        sleep = mock.AsyncMock()
+        loop = mock.Mock(time=mock.Mock(side_effect=[100.0, 100.06]))
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+
+        await rest_client._pace_request()
+
+        sleep.assert_awaited_once()
+        assert rest_client._last_request_at == 100.06
+
     async def test_start_creates_semaphore_when_limited(self, rest_client):
         rest_client._close_event = None
         rest_client._max_concurrent_requests = 2
@@ -2099,7 +2112,7 @@ class TestRESTClientImplAsync:
         rest_client._min_request_interval = 0.05
         rest_client._last_request_at = 100.0
         sleep = mock.AsyncMock()
-        loop = mock.Mock(time=mock.Mock(return_value=100.0))
+        loop = mock.Mock(time=mock.Mock(side_effect=[100.0, 100.06]))
         monkeypatch.setattr(asyncio, "sleep", sleep)
         monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
 
@@ -2108,6 +2121,7 @@ class TestRESTClientImplAsync:
 
         sleep.assert_awaited_once()
         assert sleep.await_args.args[0] == pytest.approx(0.05)
+        assert rest_client._last_request_at == 100.06
 
     async def test__request_slot_limits_concurrency(self, rest_client):
         rest_client._request_semaphore = asyncio.Semaphore(1)

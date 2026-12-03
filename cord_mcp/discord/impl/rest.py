@@ -817,12 +817,12 @@ class RESTClientImpl(rest_api.RESTClient):
         if not interval or interval <= 0:
             return
         loop = asyncio.get_running_loop()
-        now = loop.time()
-        scheduled = max(now, self._last_request_at + interval)
-        self._last_request_at = scheduled
-        delay = scheduled - now
-        if delay > 0:
-            await asyncio.sleep(delay)
+        while True:
+            now = loop.time()
+            if not self._last_request_at or now - self._last_request_at >= interval:
+                self._last_request_at = now
+                return
+            await asyncio.sleep(self._last_request_at + interval - now)
 
     @typing.final
     async def _request_inner(
