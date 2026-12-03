@@ -100,7 +100,7 @@ def _launch_signature() -> str:
     return str(uuid.UUID(int=uuid.uuid4().int & ~_LAUNCH_SIGNATURE_BITS))
 
 
-def set_data_dir(path: Path) -> None:
+def set_data_dir(path: Path | None) -> None:
     """Use a caller-provided data directory for persistent client state."""
     global _data_dir
     _data_dir = path
@@ -202,7 +202,10 @@ async def _fetch_values() -> tuple[int | None, int | None]:
     if browser_version is not None and build_number is not None:
         return build_number, browser_version
     if os.environ.get("CORD_MCP_CLIENT_PROPERTIES_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}:
-        return build_number, browser_version
+        return (
+            build_number or _FALLBACK_BUILD_NUMBER,
+            browser_version or _FALLBACK_BROWSER_VERSION,
+        )
 
     timeout = aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT)
     async with aiohttp.ClientSession(

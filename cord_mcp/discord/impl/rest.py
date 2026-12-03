@@ -351,9 +351,10 @@ def _parse_retry_after(raw: str | None) -> float | None:
         return None
 
 
+@functools.cache
 def _local_timezone() -> str:
     timezone = os.environ.get("TZ", "").strip().lstrip(":")
-    if timezone and "/" in timezone and not timezone.startswith("/"):
+    if timezone and not timezone.startswith("/") and ":" not in timezone:
         return timezone
     try:
         with open("/etc/timezone", encoding="utf-8") as file:
@@ -605,7 +606,7 @@ class RESTClientImpl(rest_api.RESTClient):
         self._executor = executor
         self._http_settings = http_settings
         self._max_retries = max_retries
-        self._max_rate_limit_explicit = max_rate_limit_explicit
+        self._max_rate_limit_explicit = max_rate_limit_explicit or max_rate_limit is not None
         self._proxy_settings = proxy_settings
         self._dumps = dumps
         self._loads = loads
@@ -615,7 +616,7 @@ class RESTClientImpl(rest_api.RESTClient):
             else bucket_manager
         )
         self._bucket_manager_owner = bucket_manager_owner
-        self._bucket_auth_key = "user"
+        self._bucket_auth_key = "anonymous"
         self._client_session = client_session
         self._client_session_owner = client_session_owner
         self._close_event: asyncio.Event | None = None
@@ -632,8 +633,7 @@ class RESTClientImpl(rest_api.RESTClient):
                 raise ValueError(msg)
 
             resolved_token_type = applications.TokenType(token_type.title())
-            if resolved_token_type in (applications.TokenType.USER, applications.TokenType.BEARER):
-                self._bucket_auth_key = f"user:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+            self._bucket_auth_key = f"token:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
             self._token = (
                 token if resolved_token_type == applications.TokenType.USER else f"{token_type.title()} {token}"
             )
@@ -674,7 +674,7 @@ class RESTClientImpl(rest_api.RESTClient):
             self._max_concurrent_requests = 2
         if self._min_request_interval is None:
             self._min_request_interval = 0.1
-        if not self._max_rate_limit_explicit:
+        if self._bucket_manager_owner and not self._max_rate_limit_explicit:
             self._bucket_manager.max_rate_limit = 900.0
         if self._close_event is not None and self._request_semaphore is None and self._max_concurrent_requests:
             self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
@@ -879,7 +879,8 @@ class RESTClientImpl(rest_api.RESTClient):
         # As per the docs, UTF-8 characters are only supported here if it's url-encoded.
         headers.put(_X_AUDIT_LOG_REASON_HEADER, reason, conversion=urllib.parse.quote)
 
-        if auth is msgspec.UNSET:
+        auth_is_default = auth is msgspec.UNSET
+        if auth_is_default:
             auth = self._token
         bucket_auth = self._bucket_auth_key if auth == self._token else auth
 
@@ -907,6 +908,10 @@ class RESTClientImpl(rest_api.RESTClient):
         while True:
             async with response_stack:
                 try:
+                    if auth_is_default:
+                        auth = self._token
+                        if auth:
+                            headers[_AUTHORIZATION_HEADER] = auth
                     if form_builder:
                         data = await form_builder.build(request_stack, executor=self._executor)
 

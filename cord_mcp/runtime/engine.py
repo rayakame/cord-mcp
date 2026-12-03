@@ -408,7 +408,8 @@ class CordMCPEngine:
                     except (TokenResolutionError, TimeoutError) as exc:
                         self._token_type = "bot"
                         logger.warning(
-                            "could not detect the token type (%s); falling back to bot. Pass --token-type to skip the probe",
+                            "could not detect the token type (%s); falling back to bot. "
+                            "Pass --token-type user for user tokens or bot to skip the probe",
                             exc,
                         )
                 if self._token_type == "bearer" and self._mode == "gateway":
@@ -440,6 +441,7 @@ class CordMCPEngine:
                                 self._retag_rest_client(
                                     bot_rest, normalize_bot_token(getattr(self._bot, "token", self._config.token))
                                 )
+                            self._wire_token_refresh(self._bot)
                         if not getattr(self._bot, "is_alive", True) and hasattr(self._bot, "start"):
                             start_res = self._bot.start()
                             if inspect.isawaitable(start_res):
@@ -521,9 +523,13 @@ class CordMCPEngine:
             bot.rest.set_token(token)
             if self._rest_client is not None and self._rest_client is not bot.rest:
                 self._rest_client.set_token(token)
+            for shard in getattr(bot, "shards", {}).values():
+                shard._token_refresh_callback = _callback
             logger.info("Discord rotated the auth token; using the new token for this session")
 
         bot._on_token_refresh = _callback  # pyright: ignore[reportPrivateUsage]
+        for shard in getattr(bot, "shards", {}).values():
+            shard._token_refresh_callback = _callback
 
     async def _start_user_gateway(self) -> None:
         bot = self._create_gateway_bot(Intents.ALL)
@@ -607,6 +613,7 @@ class CordMCPEngine:
             await self._store.close()
 
         self._gateway_ready = False
+        set_data_dir(None)
         self._mode = self._config.mode
         self._token_type = None
         self._started = False
@@ -702,6 +709,8 @@ class CordMCPEngine:
     async def _on_shard_ready(self, event: ShardReadyEvent) -> None:
         self._me = event.my_user
         self._gateway_ready = True
+        if self._token_type == "user":
+            await self._sync_existing_cache_to_store()
 
     async def _on_guild_available(self, event: GuildAvailableEvent | GuildJoinEvent) -> None:
         guild_allowed = self._config.is_guild_allowed(int(event.guild.id))

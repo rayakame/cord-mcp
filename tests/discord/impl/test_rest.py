@@ -64,7 +64,7 @@ from cord_mcp.discord import (
 )
 from cord_mcp.discord import messages as message_models
 from cord_mcp.discord.api import rest as rest_api
-from cord_mcp.discord.impl import config, rate_limits, rest, special_endpoints
+from cord_mcp.discord.impl import buckets, config, rate_limits, rest, special_endpoints
 from cord_mcp.discord.internal import data_binding, deprecation, mentions, net, routes, time
 from tests.discord import hikari_test_helpers
 
@@ -2082,13 +2082,15 @@ class TestRESTClientImplAsync:
         second = _client("second-token")
 
         assert first._bucket_auth_key != second._bucket_auth_key
+        first._token_type = applications.TokenType.BOT
+        second._token_type = applications.TokenType.BOT
+        assert first._bucket_auth_key != second._bucket_auth_key
 
     async def test_apply_safe_defaults_keeps_explicit_max_rate_limit(self):
         client = rest.RESTClientImpl(
             cache=None,
             http_settings=mock.Mock(),
             max_rate_limit=10.0,
-            max_rate_limit_explicit=True,
             proxy_settings=mock.Mock(),
             token="token",
             token_type="user",
@@ -2112,6 +2114,25 @@ class TestRESTClientImplAsync:
 
         sleep.assert_awaited_once()
         assert rest_client._last_request_at == 100.06
+
+    async def test_apply_safe_defaults_leaves_shared_manager_alone(self):
+        manager = buckets.RESTBucketManager(300.0)
+        client = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=None,
+            proxy_settings=mock.Mock(),
+            token="token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+            bucket_manager=manager,
+            bucket_manager_owner=False,
+        )
+
+        client.apply_safe_defaults()
+
+        assert manager.max_rate_limit == 300.0
 
     async def test_start_creates_semaphore_when_limited(self, rest_client):
         rest_client._close_event = None

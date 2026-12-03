@@ -87,7 +87,7 @@ async def test_resolve_token_type_prefers_bot(monkeypatch: pytest.MonkeyPatch, p
     assert await token_module.resolve_token_type("a.b.c", "auto") == "bot"
     assert sessions[0].authorizations == ["Bot a.b.c"]
     assert "Chrome/" in sessions[0].headers["User-Agent"]
-    assert "X-Super-Properties" not in sessions[0].headers
+    assert "X-Super-Properties" in sessions[0].headers
 
 
 async def test_resolve_token_type_falls_back_to_raw_user_token(

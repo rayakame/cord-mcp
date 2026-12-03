@@ -123,11 +123,11 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
         """See https://discord.com/developers/docs/topics/gateway-events#ready for more info."""
         event = self._event_factory.deserialize_ready_event(shard, payload)
 
+        self.dispatch(event)
+
         if self._cache:
             self._cache.update_me(event.my_user)
             self._cache_ready_guilds(shard, payload)
-
-        self.dispatch(event)
 
     def _cache_ready_guilds(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         # User sessions deliver their guilds in READY; bots get individual GUILD_CREATE events instead.
@@ -138,18 +138,30 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
             if "roles" not in guild_payload:
                 continue
 
-            gd = guilds.deserialize_gateway_guild(guild_payload, user_id=shard.get_user_id())
+            try:
+                gd = guilds.deserialize_gateway_guild(guild_payload, user_id=shard.get_user_id())
+            except Exception as exc:
+                _LOGGER.warning("failed to cache guild %s from READY: %s", guild_payload.get("id"), exc)
+                continue
+
             self._cache.update_guild(gd.guild)
-            self._cache.clear_guild_channels_for_guild(gd.guild.id)
-            for channel in (gd.channels or {}).values():
-                self._cache.set_guild_channel(channel)
-            self._cache.clear_roles_for_guild(gd.guild.id)
-            for role in (gd.roles or {}).values():
-                self._cache.set_role(role)
-            if self._cache_enabled_for(config.CacheComponents.MEMBERS) and not self._cache.settings.only_my_member:
+            if self._cache_enabled_for(config.CacheComponents.GUILD_CHANNELS):
+                self._cache.clear_guild_channels_for_guild(gd.guild.id)
+                for channel in (gd.channels or {}).values():
+                    self._cache.set_guild_channel(channel)
+            if self._cache_enabled_for(config.CacheComponents.ROLES):
+                self._cache.clear_roles_for_guild(gd.guild.id)
+                for role in (gd.roles or {}).values():
+                    self._cache.set_role(role)
+            if self._cache_enabled_for(config.CacheComponents.MEMBERS):
                 self._cache.clear_members_for_guild(gd.guild.id)
-                for member in (gd.members or {}).values():
-                    self._cache.set_member(member)
+                if self._cache.settings.only_my_member:
+                    my_member = (gd.members or {}).get(shard.get_user_id())
+                    if my_member is not None:
+                        self._cache.set_member(my_member)
+                else:
+                    for member in (gd.members or {}).values():
+                        self._cache.set_member(member)
             if self._cache_enabled_for(config.CacheComponents.GUILD_THREADS):
                 self._cache.clear_threads_for_guild(gd.guild.id)
                 for thread in (gd.threads or {}).values():

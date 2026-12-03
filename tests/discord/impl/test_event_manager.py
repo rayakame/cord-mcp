@@ -114,6 +114,16 @@ class TestEventManagerImpl:
 
         event_manager_impl._cache.update_guild.assert_called_once_with(guild)
 
+    def test_on_ready_survives_broken_guild(self, event_manager_impl, shard, event_factory, deserialize_gateway_guild):
+        deserialize_gateway_guild.side_effect = ValueError("bad guild")
+        event = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_ready_event.return_value = event
+
+        event_manager_impl.on_ready(shard, {"guilds": [{"id": "1", "roles": {}}]})
+
+        event_manager_impl.dispatch.assert_called_once_with(event)
+        event_manager_impl._cache.update_me.assert_called_once_with(event.my_user)
+
     def test_on_ready_stateless(self, stateless_event_manager_impl, shard, event_factory):
         payload = {}
 

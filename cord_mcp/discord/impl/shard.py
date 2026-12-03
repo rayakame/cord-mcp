@@ -80,6 +80,7 @@ _REQUEST_SOUNDBOARD_SOUNDS: typing.Final[int] = 31
 _REQUEST_CHANNEL_INFO: typing.Final[int] = 43
 # Special dispatches
 _READY: typing.Final[str] = sys.intern("READY")
+_GUILD_DELETE: typing.Final[str] = sys.intern("GUILD_DELETE")
 _RESUMED: typing.Final[str] = sys.intern("RESUMED")
 _RATE_LIMITED: typing.Final[str] = sys.intern("RATE_LIMITED")
 # If we disconnect within this period of time after starting, we should
@@ -710,9 +711,12 @@ class GatewayShardImpl(shard.GatewayShard):
             # This might throw an error, or it might not, depending on what we do with it.
             # This occurs if the run task finished before the handshake completion event,
             # which implies the shard died before it could become ready/resume...
-            keep_alive_task.result()
-            self._keep_alive_task = None
-            self._handshake_event = None
+            try:
+                keep_alive_task.result()
+            finally:
+                self._keep_alive_task = None
+                self._handshake_event = None
+                self._is_closing = False
             msg = f"shard {self._shard_id} was closed before it could start successfully"
             raise RuntimeError(msg)
 
@@ -866,6 +870,10 @@ class GatewayShardImpl(shard.GatewayShard):
                 self._seq = payload[_S]
 
                 self._logger.log(ux.TRACE, "dispatching %s with seq %s", name, self._seq)
+
+                if name == _GUILD_DELETE and self._token_type is applications.TokenType.USER:
+                    guild_id = str(data.get("id"))
+                    self._guild_ids = tuple(g for g in self._guild_ids if g != guild_id)
 
                 if name == _READY:
                     self._session_id = data["session_id"]

@@ -1507,6 +1507,30 @@ async def test_auto_probe_failure_falls_back_to_bot(monkeypatch: pytest.MonkeyPa
         assert engine.token_type == "bot"
 
 
+async def test_user_shard_ready_resyncs_store(monkeypatch) -> None:
+    rest_mock = MagicMock()
+    engine = CordMCPEngine(
+        CordMCPConfig(token="test-user-token", token_type="user", mode="gateway", db_path=":memory:"),
+        rest_client=rest_mock,
+    )
+    engine._token_type = "user"
+    sync = AsyncMock()
+    monkeypatch.setattr(CordMCPEngine, "_sync_existing_cache_to_store", sync)
+
+    await engine._on_shard_ready(
+        ShardReadyEvent(
+            shard_id=0,
+            actual_gateway_version=10,
+            resume_gateway_url="wss://gateway.discord.gg",
+            session_id="sess",
+            my_user=_make_own_user(),
+            unavailable_guilds=[],
+        )
+    )
+
+    sync.assert_awaited_once_with()
+
+
 async def test_engine_cache_first_reads_rest_fallback_and_permissions() -> None:
     cache = FakeCache()
     cached_guild = _make_gateway_guild(GUILD_ID, "Asgard")

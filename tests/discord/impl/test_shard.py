@@ -984,6 +984,8 @@ class TestGatewayShardImplAsync:
             await client.start()
 
         assert client._keep_alive_task is None
+        assert client._handshake_event is None
+        assert client._is_closing is False
 
     async def test_start_cancellation_cleans_up_keep_alive(self, client, monkeypatch):
         client._keep_alive_task = None

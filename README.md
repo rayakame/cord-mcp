@@ -133,7 +133,7 @@ User tokens make the server act as your own account instead of a bot. This is un
 2. Start the server with `--token-type user` (or `CORD_MCP_TOKEN_TYPE=user`). `auto` also works: an unprefixed token is probed at startup with `GET /users/@me` (bot, then raw user, and for dotless tokens bearer). OAuth2 access tokens should carry the `Bearer ` prefix (or `--token-type bearer`); the server falls back to REST mode because the Gateway does not accept them.
 
 > [!TIP]
-> Use `--token-type bot` for bot deployments. It skips the probe and keeps startup working when Discord is unreachable.
+> Use `--token-type bot` for bot deployments. It skips the probe and keeps startup working when Discord is unreachable. For user tokens use `--token-type user`; a failed probe falls back to bot and the Gateway then rejects the session.
 
 ```sh
 DISCORD_TOKEN="$DISCORD_USER_TOKEN" cord-mcp serve --token-type user
