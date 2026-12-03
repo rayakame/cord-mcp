@@ -118,7 +118,15 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
     def _cache_enabled_for(self, components: config.CacheComponents, /) -> bool:
         return self._cache is not None and (self._cache.settings.components & components) == components
 
-    @event_manager_base.filtered(shard_events.ShardReadyEvent, config.CacheComponents.ME)
+    @event_manager_base.filtered(
+        shard_events.ShardReadyEvent,
+        config.CacheComponents.ME
+        | config.CacheComponents.GUILDS
+        | config.CacheComponents.GUILD_CHANNELS
+        | config.CacheComponents.ROLES
+        | config.CacheComponents.MEMBERS
+        | config.CacheComponents.GUILD_THREADS,
+    )
     def on_ready(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         """See https://discord.com/developers/docs/topics/gateway-events#ready for more info."""
         event = self._event_factory.deserialize_ready_event(shard, payload)
@@ -131,7 +139,16 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
 
     def _cache_ready_guilds(self, shard: gateway_shard.GatewayShard, payload: data_binding.JSONObject) -> None:
         # User sessions deliver their guilds in READY; bots get individual GUILD_CREATE events instead.
-        if not self._cache or not self._cache_enabled_for(config.CacheComponents.GUILDS):
+        if not self._cache:
+            return
+        supported = (
+            config.CacheComponents.GUILDS
+            | config.CacheComponents.GUILD_CHANNELS
+            | config.CacheComponents.ROLES
+            | config.CacheComponents.MEMBERS
+            | config.CacheComponents.GUILD_THREADS
+        )
+        if not any(self._cache_enabled_for(component) for component in supported):
             return
 
         for guild_payload in payload.get("guilds", []):
@@ -144,7 +161,8 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
                 _LOGGER.warning("failed to cache guild %s from READY: %s", guild_payload.get("id"), exc)
                 continue
 
-            self._cache.update_guild(gd.guild)
+            if self._cache_enabled_for(config.CacheComponents.GUILDS):
+                self._cache.update_guild(gd.guild)
             if self._cache_enabled_for(config.CacheComponents.GUILD_CHANNELS):
                 self._cache.clear_guild_channels_for_guild(gd.guild.id)
                 for channel in (gd.channels or {}).values():

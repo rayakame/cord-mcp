@@ -1127,8 +1127,7 @@ class TestGatewayShardImplAsync:
             await client._subscribe_guilds([str(index) for index in range(200)])
 
         assert send_json.await_count == 2
-        assert sleep.await_args_list[0].args == (0.2,)
-        assert sleep.await_args_list[1].args == (1.0,)
+        sleep.assert_awaited_once_with(1.0)
         assert "failed to send guild subscriptions: closed" in caplog.text
 
     async def test_update_presence(self, client):

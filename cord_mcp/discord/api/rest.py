@@ -1581,6 +1581,7 @@ class RESTClient(traits.NetworkSettingsAware, abc.ABC):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: serde.UnsetOr[messages_.MessageFlag] = msgspec.UNSET,
+        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         """Edit an existing message in a given channel.
 

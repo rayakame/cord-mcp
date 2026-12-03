@@ -1629,6 +1629,7 @@ class RESTClientImpl(rest_api.RESTClient):
             snowflakes.SnowflakeishSequence[users_.PartialUser | guilds.Member] | bool
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
+        include_allowed_mentions: bool = True,
         edit: bool = False,
     ) -> tuple[data_binding.JSONObjectBuilder, data_binding.URLEncodedFormBuilder | None]:
         if not serde.any_unset(attachment, attachments):
@@ -1724,10 +1725,11 @@ class RESTClientImpl(rest_api.RESTClient):
         body.put("components", serialized_components)
         body.put("poll", poll, conversion=lambda p: p.build())
         body.put("shared_client_theme", shared_client_theme, conversion=_serialize_shared_client_theme)
-        body.put(
-            "allowed_mentions",
-            mentions.generate_allowed_mentions(mentions_everyone, mentions_reply, user_mentions, role_mentions),
-        )
+        if include_allowed_mentions:
+            body.put(
+                "allowed_mentions",
+                mentions.generate_allowed_mentions(mentions_everyone, mentions_reply, user_mentions, role_mentions),
+            )
         body.put_snowflake_array("sticker_ids", (sticker,) if sticker else stickers)
 
         if nonce:
@@ -1837,6 +1839,7 @@ class RESTClientImpl(rest_api.RESTClient):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: msgspec.UnsetType | int | messages_.MessageFlag = msgspec.UNSET,
+        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         route = routes.POST_CHANNEL_MESSAGES.compile(channel=channel)
         body, form_builder = self._build_message_payload(
@@ -1971,6 +1974,7 @@ class RESTClientImpl(rest_api.RESTClient):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: msgspec.UnsetType | int | messages_.MessageFlag = msgspec.UNSET,
+        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         route = routes.PATCH_CHANNEL_MESSAGE.compile(channel=channel, message=message)
         body, form_builder = self._build_message_payload(
@@ -1986,6 +1990,7 @@ class RESTClientImpl(rest_api.RESTClient):
             mentions_reply=mentions_reply,
             user_mentions=user_mentions,
             role_mentions=role_mentions,
+            include_allowed_mentions=not omit_allowed_mentions,
             edit=True,
         )
 
@@ -2316,6 +2321,7 @@ class RESTClientImpl(rest_api.RESTClient):
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
         flags: msgspec.UnsetType | int | messages_.MessageFlag = msgspec.UNSET,
+        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         # int(ExecutableWebhook) isn't guaranteed to be valid nor the ID used to execute this entity as a webhook.
         webhook_id = webhook if isinstance(webhook, int) else webhook.webhook_id
@@ -2391,6 +2397,7 @@ class RESTClientImpl(rest_api.RESTClient):
             snowflakes.SnowflakeishSequence[users_.PartialUser | guilds.Member] | bool
         ] = msgspec.UNSET,
         role_mentions: serde.UnsetOr[snowflakes.SnowflakeishSequence[guilds.PartialRole] | bool] = msgspec.UNSET,
+        omit_allowed_mentions: bool = False,
     ) -> messages_.Message:
         # int(ExecutableWebhook) isn't guaranteed to be valid nor the ID used to execute this entity as a webhook.
         webhook_id = webhook if isinstance(webhook, int) else webhook.webhook_id
@@ -2410,6 +2417,7 @@ class RESTClientImpl(rest_api.RESTClient):
             mentions_everyone=mentions_everyone,
             user_mentions=user_mentions,
             role_mentions=role_mentions,
+            include_allowed_mentions=not omit_allowed_mentions,
             edit=True,
         )
 

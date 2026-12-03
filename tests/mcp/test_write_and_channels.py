@@ -384,6 +384,7 @@ async def test_edit_message_user_token_allows_flag_only_foreign(
     assert result["id"] == str(MSG_TARGET_ID)
     spec_rest_client.fetch_message.assert_not_called()
     spec_rest_client.edit_message.assert_awaited_once()
+    assert "mentions_everyone" not in spec_rest_client.edit_message.await_args.kwargs
 
 
 async def test_channels_crud_reorder_and_permission_overwrites(

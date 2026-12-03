@@ -1595,6 +1595,7 @@ class TestRESTClientImpl:
                 mentions_reply=None,
                 user_mentions=None,
                 role_mentions=None,
+                include_allowed_mentions=True,
                 edit=True,
             )
 
@@ -1695,6 +1696,7 @@ class TestRESTClientImpl:
                 mentions_reply=None,
                 user_mentions=None,
                 role_mentions=None,
+                include_allowed_mentions=True,
                 edit=True,
             )
 
@@ -3455,6 +3457,7 @@ class TestRESTClientImplAsync:
             mentions_reply=serde.UNSET,
             user_mentions=[9876],
             role_mentions=[1234],
+            include_allowed_mentions=True,
             edit=True,
         )
         mock_form.add_field.assert_called_once_with(
@@ -3506,6 +3509,7 @@ class TestRESTClientImplAsync:
             mentions_reply=serde.UNSET,
             user_mentions=[9876],
             role_mentions=[1234],
+            include_allowed_mentions=True,
             edit=True,
         )
         rest_client._request.assert_awaited_once_with(expected_route, json={"testing": "ensure_in_test"})
@@ -4167,6 +4171,7 @@ class TestRESTClientImplAsync:
             mentions_everyone=False,
             user_mentions=[9876],
             role_mentions=[1234],
+            include_allowed_mentions=True,
             edit=True,
         )
         mock_form.add_field.assert_called_once_with(
@@ -4201,6 +4206,7 @@ class TestRESTClientImplAsync:
             mentions_everyone=serde.UNSET,
             user_mentions=serde.UNSET,
             role_mentions=serde.UNSET,
+            include_allowed_mentions=True,
             edit=True,
         )
         mock_form.add_field.assert_called_once_with(
@@ -4255,6 +4261,7 @@ class TestRESTClientImplAsync:
             mentions_everyone=False,
             user_mentions=[9876],
             role_mentions=[1234],
+            include_allowed_mentions=True,
             edit=True,
         )
         rest_client._request.assert_awaited_once_with(
@@ -4285,6 +4292,7 @@ class TestRESTClientImplAsync:
             mentions_everyone=serde.UNSET,
             user_mentions=serde.UNSET,
             role_mentions=serde.UNSET,
+            include_allowed_mentions=True,
             edit=True,
         )
         rest_client._request.assert_awaited_once_with(

@@ -835,11 +835,11 @@ class GatewayShardImpl(shard.GatewayShard):
         sent = 0
         for subscriptions in batches:
             sent += len(subscriptions)
-            if sent < len(guild_ids):
-                await asyncio.sleep(0.2)
             for attempt in range(2):
                 try:
                     await self._send_json({_OP: _GUILD_SUBSCRIPTIONS_BULK, _D: {"subscriptions": subscriptions}})
+                    if sent < len(guild_ids):
+                        await asyncio.sleep(0.2)
                     break
                 except Exception as exc:
                     self._logger.debug("failed to send guild subscriptions: %s", exc)

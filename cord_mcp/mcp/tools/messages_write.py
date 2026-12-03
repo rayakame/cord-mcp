@@ -115,7 +115,7 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         effective_reply: bool = (
             engine.config.default_allow_replied_user_mention if mention_replied_user is None else mention_replied_user
         )
-        mentions_kw = build_safe_mentions(
+        mentions_kwargs = build_safe_mentions(
             allow_everyone=allow_everyone,
             allow_users=effective_users,
             allow_roles=allow_role_mentions,
@@ -143,10 +143,10 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
             tts=True if tts else msgspec.UNSET,
             reply=reply_sf if reply_sf is not None else msgspec.UNSET,
             reply_must_exist=fail_if_reply_not_exists if reply_sf is not None else msgspec.UNSET,
-            mentions_everyone=mentions_kw["mentions_everyone"],
-            user_mentions=mentions_kw["user_mentions"],
-            role_mentions=mentions_kw["role_mentions"],
-            mentions_reply=mentions_kw["mentions_reply"],
+            mentions_everyone=mentions_kwargs["mentions_everyone"],
+            user_mentions=mentions_kwargs["user_mentions"],
+            role_mentions=mentions_kwargs["role_mentions"],
+            mentions_reply=mentions_kwargs["mentions_reply"],
             flags=flags_arg,
         )
         return await _index_and_serialize(engine, created, guild_id)
@@ -304,18 +304,22 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         else:
             flags_arg = msgspec.UNSET
 
-        effective_users: bool | list[str] = (
-            engine.config.default_allow_user_mentions if allow_user_mentions is None else allow_user_mentions
-        )
-        effective_reply: bool = (
-            engine.config.default_allow_replied_user_mention if mention_replied_user is None else mention_replied_user
-        )
-        mentions_kw = build_safe_mentions(
-            allow_everyone=allow_everyone,
-            allow_users=effective_users,
-            allow_roles=allow_role_mentions,
-            reply_mention=effective_reply,
-        )
+        mentions_kwargs: dict[str, Any] = {}
+        if not flags_only:
+            effective_users: bool | list[str] = (
+                engine.config.default_allow_user_mentions if allow_user_mentions is None else allow_user_mentions
+            )
+            effective_reply: bool = (
+                engine.config.default_allow_replied_user_mention
+                if mention_replied_user is None
+                else mention_replied_user
+            )
+            mentions_kwargs = build_safe_mentions(
+                allow_everyone=allow_everyone,
+                allow_users=effective_users,
+                allow_roles=allow_role_mentions,
+                reply_mention=effective_reply,
+            )
 
         edited = await engine.rest.edit_message(
             cid,
@@ -324,11 +328,9 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
             embeds=embeds_arg,
             components=components_arg,
             attachments=attachments_arg,
-            mentions_everyone=mentions_kw["mentions_everyone"],
-            user_mentions=mentions_kw["user_mentions"],
-            role_mentions=mentions_kw["role_mentions"],
-            mentions_reply=mentions_kw["mentions_reply"],
+            **mentions_kwargs,
             flags=flags_arg,
+            omit_allowed_mentions=flags_only,
         )
         return await _index_and_serialize(engine, edited, guild_id)
 
