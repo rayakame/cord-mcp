@@ -178,6 +178,8 @@ class RESTApp(traits.ExecutorAware):
         "_http_settings",
         "_loads",
         "_max_concurrent_requests",
+        "_max_rate_limit",
+        "_max_rate_limit_explicit",
         "_max_retries",
         "_min_request_interval",
         "_proxy_settings",
@@ -193,7 +195,7 @@ class RESTApp(traits.ExecutorAware):
         dumps: data_binding.JSONEncoder = data_binding.default_json_dumps,
         loads: data_binding.JSONDecoder = data_binding.default_json_loads,
         max_concurrent_requests: int | None = None,
-        max_rate_limit: float = 300.0,
+        max_rate_limit: float | None = None,
         max_retries: int = 3,
         min_request_interval: float | None = None,
         proxy_settings: config_impl.ProxySettings | None = None,
@@ -206,11 +208,13 @@ class RESTApp(traits.ExecutorAware):
         self._dumps = dumps
         self._executor = executor
         self._max_retries = max_retries
+        self._max_rate_limit = max_rate_limit
+        self._max_rate_limit_explicit = max_rate_limit is not None
         self._max_concurrent_requests = max_concurrent_requests
         self._min_request_interval = min_request_interval
         self._user_safe_defaults = user_safe_defaults
         self._url = url
-        self._bucket_manager = buckets_impl.RESTBucketManager(max_rate_limit)
+        self._bucket_manager = buckets_impl.RESTBucketManager(300.0 if max_rate_limit is None else max_rate_limit)
         self._client_session: aiohttp.ClientSession | None = None
 
     @property
@@ -318,6 +322,8 @@ class RESTApp(traits.ExecutorAware):
             executor=self._executor,
             http_settings=self._http_settings,
             max_concurrent_requests=self._max_concurrent_requests,
+            max_rate_limit=self._max_rate_limit,
+            max_rate_limit_explicit=self._max_rate_limit_explicit,
             max_retries=self._max_retries,
             min_request_interval=self._min_request_interval,
             proxy_settings=self._proxy_settings,
@@ -537,6 +543,7 @@ class RESTClientImpl(rest_api.RESTClient):
         "_last_request_at",
         "_loads",
         "_max_concurrent_requests",
+        "_max_rate_limit_explicit",
         "_max_retries",
         "_min_request_interval",
         "_proxy_settings",
@@ -558,7 +565,8 @@ class RESTClientImpl(rest_api.RESTClient):
         client_session: aiohttp.ClientSession | None = None,
         client_session_owner: bool = True,
         max_concurrent_requests: int | None = None,
-        max_rate_limit: float = 300.0,
+        max_rate_limit: float | None = None,
+        max_rate_limit_explicit: bool = False,
         max_retries: int = 3,
         min_request_interval: float | None = None,
         proxy_settings: config_impl.ProxySettings,
@@ -588,11 +596,14 @@ class RESTClientImpl(rest_api.RESTClient):
         self._executor = executor
         self._http_settings = http_settings
         self._max_retries = max_retries
+        self._max_rate_limit_explicit = max_rate_limit_explicit
         self._proxy_settings = proxy_settings
         self._dumps = dumps
         self._loads = loads
         self._bucket_manager = (
-            buckets_impl.RESTBucketManager(max_rate_limit) if bucket_manager is None else bucket_manager
+            buckets_impl.RESTBucketManager(300.0 if max_rate_limit is None else max_rate_limit)
+            if bucket_manager is None
+            else bucket_manager
         )
         self._bucket_manager_owner = bucket_manager_owner
         self._client_session = client_session
@@ -646,15 +657,12 @@ class RESTClientImpl(rest_api.RESTClient):
         return self._token_type
 
     def apply_safe_defaults(self) -> None:
-        """Apply conservative pacing where no explicit values were given.
-
-        A maximum of exactly 300 seconds is indistinguishable from the default and is raised to 900.
-        """
+        """Apply conservative pacing where no explicit values were given."""
         if self._max_concurrent_requests is None:
             self._max_concurrent_requests = 2
         if self._min_request_interval is None:
             self._min_request_interval = 0.1
-        if self._bucket_manager.max_rate_limit == 300.0:
+        if not self._max_rate_limit_explicit:
             self._bucket_manager.max_rate_limit = 900.0
         if self._close_event is not None and self._request_semaphore is None and self._max_concurrent_requests:
             self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)

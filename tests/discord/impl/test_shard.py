@@ -42,10 +42,9 @@ from tests.discord import hikari_test_helpers
 def test_log_filterer():
     filterer = shard._log_filterer(b"TOKEN")
 
-    returned = filterer(b"this log contains the TOKEN and it should get removed and the TOKEN here too")
-    assert returned == (
-        b"this log contains the **REDACTED TOKEN** and it should get removed and the **REDACTED TOKEN** here too"
-    )
+    returned = filterer(b'this log contains the TOKEN and {"auth_token":"SECRET"}')
+    assert returned.count(b"**REDACTED TOKEN**") == 2
+    assert b"SECRET" not in returned
 
 
 def test__serialize_activity_when_activity_is_None():

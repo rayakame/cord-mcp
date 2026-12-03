@@ -260,6 +260,10 @@ async def test_discovery_channel_details_permissions_roles_members_and_users(
     bot_guild_perms = await call_tool_json(mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID)})
     assert bot_guild_perms["is_bot_self"] is True
     assert bot_guild_perms["is_self"] is True
+    explicit_self = await call_tool_json(
+        mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID), "user_id": str(BOT_ID)}
+    )
+    assert explicit_self["is_self"] is True
     assert bot_guild_perms["user_id"] == str(BOT_ID)
     assert bot_guild_perms["scope"] == "guild"
     assert "MANAGE_CHANNELS" in bot_guild_perms["permissions"]["allowed"]

@@ -304,7 +304,7 @@ def register_discovery_tools(server: MCPServer[Any], get_engine: EngineGetter) -
         else:
             resolved_uid = None
 
-        is_self = uid is None
+        is_self = uid is None or (engine.me is not None and uid == engine.me.id)
         return {
             "guild_id": str(int(gid)),
             "user_id": resolved_uid,

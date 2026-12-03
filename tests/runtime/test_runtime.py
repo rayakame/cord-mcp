@@ -1482,9 +1482,10 @@ async def test_bearer_token_falls_back_to_rest_mode() -> None:
         assert engine.active_intents is None
 
 
-async def test_engine_sets_client_data_dir_from_database(tmp_path) -> None:
+async def test_engine_sets_client_data_dir_from_database(tmp_path, monkeypatch) -> None:
     from cord_mcp.discord.impl import client_properties
 
+    monkeypatch.setattr(client_properties, "_data_dir", None)
     db = tmp_path / "db" / "messages.db"
     engine = CordMCPEngine(CordMCPConfig(token="test-bot-token", db_path=db))
 

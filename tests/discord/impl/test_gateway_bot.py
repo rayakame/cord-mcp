@@ -205,6 +205,7 @@ class TestGatewayBot:
             http_settings=bot._http_settings,
             max_concurrent_requests=None,
             max_rate_limit=200,
+            max_rate_limit_explicit=True,
             max_retries=0,
             min_request_interval=None,
             proxy_settings=bot._proxy_settings,

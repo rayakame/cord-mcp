@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import logging
 import platform
+import re
 import sys
 import typing
 import urllib.parse
@@ -113,9 +114,13 @@ class _DisconnectedError(Exception):
     """Raised into queued payloads when the connection drops."""
 
 
+_AUTH_TOKEN_REGEX: typing.Final[re.Pattern[bytes]] = re.compile(rb'("auth_token"\s*:\s*")[^"]+(")')
+
+
 def _log_filterer(token: bytes) -> typing.Callable[[bytes], bytes]:
     def filterer(entry: bytes) -> bytes:
-        return entry.replace(token, b"**REDACTED TOKEN**")
+        entry = entry.replace(token, b"**REDACTED TOKEN**")
+        return _AUTH_TOKEN_REGEX.sub(rb"\1**REDACTED TOKEN**\2", entry)
 
     return filterer
 
