@@ -253,6 +253,30 @@ class TestManualRateLimiter:
             assert limiter.reset_at == pytest.approx(time.time() + 5, abs=1)
 
     @pytest.mark.asyncio
+    async def test_unlock_keeps_the_deadline_throttle_published_when_it_starts_late(self, monkeypatch):
+        now = [1000.0]
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def recording_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(rate_limits.time, "time", lambda: now[0])
+        monkeypatch.setattr(rate_limits.asyncio, "sleep", recording_sleep)
+
+        with rate_limits.ManualRateLimiter() as limiter:
+            limiter.throttle(5)
+            unlock = limiter.throttle_task
+            assert unlock is not None
+            now[0] += 4
+            await real_sleep(0)
+
+            assert limiter.reset_at == 1005.0
+            assert sleeps == [pytest.approx(1.0)]
+            await unlock
+
+    @pytest.mark.asyncio
     async def test_waiter_cancelled_during_pause_does_not_block_the_others(self):
         with rate_limits.ManualRateLimiter() as limiter:
             limiter.throttle(0.05)

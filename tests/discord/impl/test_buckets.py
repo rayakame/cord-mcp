@@ -30,6 +30,28 @@ from cord_mcp.discord import errors
 from cord_mcp.discord.impl import buckets, rate_limits
 from cord_mcp.discord.internal import routes
 
+_real_sleep = asyncio.sleep
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+        self._reads_since_sleep = 0
+
+    def time(self) -> float:
+        self._reads_since_sleep += 1
+        if self._reads_since_sleep > 1000:
+            # A limiter spinning without sleeping would freeze the loop, and with it any test timeout.
+            raise RuntimeError("rate limiter keeps reading the clock without sleeping")
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self._reads_since_sleep = 0
+        self.sleeps.append(delay)
+        self.now += max(delay, 0.0)
+        await _real_sleep(0)
+
 
 class TestRESTBucket:
     @pytest.fixture
@@ -249,46 +271,47 @@ class TestRESTBucket:
 
         assert bucket.get_time_until_increase(now) == pytest.approx(0.05)
 
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(rate_limits.time, "time", clock.time)
+        monkeypatch.setattr(rate_limits.asyncio, "sleep", clock.sleep)
+        return clock
+
     @pytest.mark.asyncio
-    async def test_out_of_sync_window_releases_one_period_after_it_was_due_to_move(self, compiled_route):
-        loop = asyncio.get_running_loop()
+    async def test_out_of_sync_window_releases_one_period_after_it_was_due_to_move(self, compiled_route, clock):
         bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
         bucket._is_unknown = False
         bucket._out_of_sync = True
         bucket.limit = 2
         bucket.remaining = 0
         bucket.period = 0.5
-        bucket.move_at = time.time() - 0.45
-        started = loop.time()
+        bucket.move_at = clock.now - 0.45
+        started = clock.now
 
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(5):
             await bucket.acquire()
 
-        assert 0.04 <= loop.time() - started < 0.2
+        assert clock.now - started == pytest.approx(0.05, abs=0.002)
         bucket.close()
 
     @pytest.mark.asyncio
-    async def test_waiting_on_an_out_of_sync_window_does_not_block_the_event_loop(self, compiled_route):
-        loop = asyncio.get_running_loop()
+    async def test_waiting_on_an_out_of_sync_window_does_not_block_the_event_loop(self, compiled_route, clock):
         bucket = buckets.RESTBucket("spaghetti", compiled_route, float("inf"))
         bucket._is_unknown = False
         bucket._out_of_sync = True
         bucket.limit = 2
         bucket.remaining = 0
         bucket.period = 0.3
-        bucket.move_at = time.time() + 0.05
-        started = loop.time()
-        waiting = asyncio.create_task(bucket.acquire())
-        lags: list[float] = []
+        bucket.move_at = clock.now + 0.05
+        started = clock.now
 
-        while not waiting.done():
-            before = loop.time()
-            await asyncio.sleep(0.01)
-            lags.append(loop.time() - before)
+        async with asyncio.timeout(5):
+            await bucket.acquire()
 
-        await waiting
-        assert max(lags) < 0.1
-        assert loop.time() - started >= 0.3
+        assert clock.sleeps[:2] == [pytest.approx(0.05), pytest.approx(0.3)]
+        assert all(delay > 0 for delay in clock.sleeps)
+        assert clock.now - started == pytest.approx(0.35, abs=0.002)
         bucket.close()
 
     def test_resolve_when_not_unknown(self, compiled_route):
@@ -368,6 +391,41 @@ class TestRESTBucketManager:
         assert exc_info.value.is_global is True
         assert exc_info.value.route is route
         assert bucket_manager._global_ratelimit.queue == []
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_acquire_global_queued_on_a_pause_fails_once_it_is_extended_past_the_cap(self, bucket_manager):
+        route = routes.Route("GET", "/foo").compile()
+        bucket_manager._max_rate_limit = 10
+        bucket_manager.throttle(5)
+        waiting = asyncio.create_task(bucket_manager.acquire_global(route))
+        await asyncio.sleep(0)
+        assert len(bucket_manager._global_ratelimit.queue) == 1
+
+        bucket_manager.throttle(60)
+
+        async with asyncio.timeout(1):
+            with pytest.raises(errors.RateLimitTooLongError) as exc_info:
+                await waiting
+        assert exc_info.value.is_global is True
+        bucket_manager._global_ratelimit.close()
+
+    @pytest.mark.asyncio
+    async def test_acquire_global_queued_on_a_pause_waits_out_an_extension_within_the_cap(self, bucket_manager):
+        route = routes.Route("GET", "/foo").compile()
+        bucket_manager.throttle(5)
+        waiting = asyncio.create_task(bucket_manager.acquire_global(route))
+        await asyncio.sleep(0)
+
+        bucket_manager.throttle(60)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert not waiting.done()
+        assert len(bucket_manager._global_ratelimit.queue) == 1
+        bucket_manager._global_ratelimit.throttle(0)
+        async with asyncio.timeout(1):
+            await waiting
         bucket_manager._global_ratelimit.close()
 
     @pytest.mark.asyncio

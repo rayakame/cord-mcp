@@ -51,6 +51,14 @@ def ok(delay: float = 0.0) -> Handler:
     return handler
 
 
+def held_until(event: asyncio.Event) -> Handler:
+    async def handler(request: web.Request) -> web.StreamResponse:
+        await event.wait()
+        return web.json_response({"ok": True})
+
+    return handler
+
+
 def json_status(status: int, body: object, headers: dict[str, str] | None = None) -> Handler:
     async def handler(request: web.Request) -> web.StreamResponse:
         return web.json_response(body, status=status, headers=headers)
@@ -146,6 +154,17 @@ def slow_body(delay: float) -> Handler:
         return response
 
     return handler
+
+
+class SignallingSemaphore(asyncio.Semaphore):
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.blocked = asyncio.Event()
+
+    async def acquire(self) -> typing.Literal[True]:
+        if self.locked():
+            self.blocked.set()
+        return await super().acquire()
 
 
 @pytest.fixture
@@ -266,16 +285,24 @@ class TestResponseBodyHandling:
 
 class TestBotDefaults:
     async def test_bot_client_is_not_paced(self, discord_server):
-        discord_server.handlers = [ok(delay=0.2) for _ in range(3)]
+        all_arrived = asyncio.Event()
+
+        async def held_until_all_arrive(request: web.Request) -> web.StreamResponse:
+            if len(discord_server.calls) == 3:
+                all_arrived.set()
+            await all_arrived.wait()
+            return web.json_response({"ok": True})
+
+        discord_server.handlers = [held_until_all_arrive for _ in range(3)]
 
         async with make_client(discord_server.url) as client:
             assert client._request_semaphore is None
             assert client._min_request_interval is None
             assert client._bucket_manager.max_rate_limit == 300.0
-            await asyncio.gather(*(client._request(route) for route in (ROUTE_A, ROUTE_B, ROUTE_C)))
+            async with asyncio.timeout(5):
+                await asyncio.gather(*(client._request(route) for route in (ROUTE_A, ROUTE_B, ROUTE_C)))
 
-        arrivals = [call.at for call in discord_server.calls]
-        assert max(arrivals) - min(arrivals) < 0.09
+        assert len(discord_server.calls) == 3
 
 
 class TestRequestSlot:
@@ -290,56 +317,91 @@ class TestRequestSlot:
     )
     async def test_slot_is_free_while_waiting_to_retry(self, discord_server, monkeypatch, failure):
         monkeypatch.setattr(rest.rate_limits, "ExponentialBackOff", lambda **kwargs: itertools.repeat(0.3))
+        real_sleep = asyncio.sleep
+        retry_sleep_started = asyncio.Event()
+        retry_sleep_ended = asyncio.Event()
+
+        async def held_retry_sleep(delay: float) -> None:
+            if delay != 0.3:
+                await real_sleep(delay)
+                return
+            retry_sleep_started.set()
+            await retry_sleep_ended.wait()
+
+        monkeypatch.setattr(rest.asyncio, "sleep", held_retry_sleep)
         discord_server.handlers = [failure, ok(), ok()]
 
         async with make_client(discord_server.url, max_concurrent_requests=1) as client:
             # aiohttp itself resends idempotent requests once after a disconnect.
             first = asyncio.create_task(client._request(POST_A))
-            await asyncio.sleep(0.05)
-            async with asyncio.timeout(0.2):
+            async with asyncio.timeout(5):
+                await retry_sleep_started.wait()
                 assert await client._request(ROUTE_B) == {"ok": True}
-            assert await first == {"ok": True}
+            retry_sleep_ended.set()
+            async with asyncio.timeout(5):
+                assert await first == {"ok": True}
 
         assert [call.path for call in discord_server.calls] == ["/api/a/1", "/api/b/1", "/api/a/1"]
 
 
 class TestTokenRotation:
     async def test_token_set_while_waiting_for_a_slot_is_sent(self, discord_server):
-        discord_server.handlers = [ok(delay=0.1), ok()]
+        first_answered = asyncio.Event()
+        discord_server.handlers = [held_until(first_answered), ok()]
 
         async with make_client(discord_server.url, max_concurrent_requests=1) as client:
+            slot = client._request_semaphore = SignallingSemaphore(1)
             first = asyncio.create_task(client._request(ROUTE_A))
-            await asyncio.sleep(0.02)
             second = asyncio.create_task(client._request(ROUTE_B))
-            await asyncio.sleep(0.02)
+            async with asyncio.timeout(5):
+                await slot.blocked.wait()
             client.set_token("rotated")
-            await asyncio.gather(first, second)
+            first_answered.set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(first, second)
 
         assert [call.headers["Authorization"] for call in discord_server.calls] == ["Bot token", "Bot rotated"]
 
-    async def test_token_set_while_paused_is_sent(self, discord_server):
-        discord_server.handlers = [json_status(429, {"global": True, "retry_after": 0.1, "message": "global"}), ok()]
+    async def test_token_set_while_paused_is_sent(self, discord_server, monkeypatch):
+        paused = asyncio.Event()
+        acquire = rest.rate_limits.ManualRateLimiter.acquire
+
+        async def signalling_acquire(self: rest.rate_limits.ManualRateLimiter) -> None:
+            if self.throttle_task is not None:
+                paused.set()
+            await acquire(self)
+
+        monkeypatch.setattr(rest.rate_limits.ManualRateLimiter, "acquire", signalling_acquire)
+        discord_server.handlers = [json_status(429, {"global": True, "retry_after": 60, "message": "global"}), ok()]
 
         async with make_client(discord_server.url) as client:
+            pause = client._bucket_manager._global_ratelimit
             request = asyncio.create_task(client._request(ROUTE_A))
-            await asyncio.sleep(0.05)
+            async with asyncio.timeout(5):
+                await paused.wait()
             client.set_token("rotated")
-            assert await request == {"ok": True}
+            pause.throttle(0)
+            async with asyncio.timeout(5):
+                assert await request == {"ok": True}
 
         assert [call.headers["Authorization"] for call in discord_server.calls] == ["Bot token", "Bot rotated"]
 
     async def test_user_token_set_while_waiting_is_sent_with_browser_headers(self, discord_server, user_properties):
-        discord_server.handlers = [ok(delay=0.1), ok()]
+        first_answered = asyncio.Event()
+        discord_server.handlers = [held_until(first_answered), ok()]
 
         async with make_client(
             discord_server.url, token="user-token", token_type="User", max_concurrent_requests=1
         ) as client:
+            slot = client._request_semaphore = SignallingSemaphore(1)
             first = asyncio.create_task(client._request(ROUTE_A))
-            await asyncio.sleep(0.02)
             second = asyncio.create_task(client._request(ROUTE_B))
-            await asyncio.sleep(0.02)
+            async with asyncio.timeout(5):
+                await slot.blocked.wait()
             client.set_token("rotated")
-            await asyncio.gather(first, second)
+            first_answered.set()
+            async with asyncio.timeout(5):
+                await asyncio.gather(first, second)
 
         sent = discord_server.calls[1].headers
         assert sent["Authorization"] == "rotated"
@@ -594,6 +656,27 @@ class TestUsedUpBucket:
 
         assert len(discord_server.calls) == 3
 
+    async def test_used_up_429_without_body_retry_after_waits_its_retry_after_header(self, discord_server):
+        headers = {"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "0", "Retry-After": "0.1"}
+        discord_server.handlers = [json_status(429, {"message": "slow down", "global": False}, headers), ok()]
+
+        async with make_client(discord_server.url) as client:
+            assert await client._request(ROUTE_A) == {"ok": True}
+
+        assert len(discord_server.calls) == 2
+        assert discord_server.calls[1].at - discord_server.calls[0].at >= 0.08
+
+    async def test_used_up_429_without_any_retry_after_is_retried_like_one_without_a_wait(self, discord_server):
+        headers = {"X-RateLimit-Scope": "user", "X-RateLimit-Remaining": "0"}
+        discord_server.handlers = [json_status(429, {"message": "slow down"}, headers) for _ in range(5)]
+
+        async with make_client(discord_server.url, max_retries=1) as client:
+            with pytest.raises(errors.ClientHTTPResponseError) as exc_info:
+                await client._request(ROUTE_A)
+
+        assert exc_info.value.status == 429
+        assert len(discord_server.calls) == 2
+
     @pytest.mark.parametrize("scope", ["shared", None])
     async def test_429_with_nothing_remaining_outside_user_scope_is_capped(self, discord_server, scope):
         discord_server.handlers = [used_up_bucket_429(0.02, scope=scope) for _ in range(5)]
@@ -716,4 +799,27 @@ class TestClose:
 
         with pytest.raises(errors.ComponentStateConflictError):
             await waiting
+        assert discord_server.calls == []
+
+    async def test_request_waiting_for_a_slot_across_a_restart_raises_state_conflict(self, discord_server):
+        async with aiohttp.ClientSession() as session:
+            client = make_client(
+                discord_server.url, max_concurrent_requests=1, client_session=session, client_session_owner=False
+            )
+            client.start()
+            old_slot = client._request_semaphore = SignallingSemaphore(1)
+            await old_slot.acquire()
+            waiting = asyncio.create_task(client._request(ROUTE_A))
+            async with asyncio.timeout(5):
+                await old_slot.blocked.wait()
+
+            await client.close()
+            client.start()
+            old_slot.release()
+
+            async with asyncio.timeout(5):
+                with pytest.raises(errors.ComponentStateConflictError):
+                    await waiting
+            await client.close()
+
         assert discord_server.calls == []

@@ -18,7 +18,7 @@ from cord_mcp.config import ConnectionMode, CordMCPConfig
 from cord_mcp.discord import serde
 from cord_mcp.discord.api.cache import Cache
 from cord_mcp.discord.api.rest import RESTClient
-from cord_mcp.discord.applications import TokenType
+from cord_mcp.discord.applications import TokenType, get_token_id
 from cord_mcp.discord.channels import (
     ChannelType,
     GuildChannel,
@@ -104,10 +104,10 @@ _BACKFILLABLE_CHANNEL_TYPES: frozenset[int] = frozenset(
 _REPROBE_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
 _REPROBE_INTERVAL: float = 300.0
 
-# set_data_dir has no getter and its only callers go through the claims below, which track the value and its owner.
-_client_data_dir: tuple[Path | None, object | None] = (None, None)
+# set_data_dir has no getter and its only callers go through the claims below, so the newest live claim is in effect.
+_data_dir_claims: list[tuple[object, Path]] = []
 
-type DataDirClaim = tuple[object, tuple[Path | None, object | None]]
+type DataDirClaim = object
 
 
 def claim_client_data_dir(db_path: Path | str) -> DataDirClaim | None:
@@ -115,24 +115,21 @@ def claim_client_data_dir(db_path: Path | str) -> DataDirClaim | None:
 
     Returns `None` for `:memory:` databases, which keep the XDG default.
     """
-    global _client_data_dir
     if not isinstance(db_path, Path):
         return None
-    claim: DataDirClaim = (object(), _client_data_dir)
-    _client_data_dir = (db_path.parent, claim[0])
+    claim: DataDirClaim = object()
+    _data_dir_claims.append((claim, db_path.parent))
     set_data_dir(db_path.parent)
     return claim
 
 
 def release_client_data_dir(claim: DataDirClaim | None) -> None:
-    """Undo `claim_client_data_dir` unless a newer claim is in effect."""
-    global _client_data_dir
-    if claim is None:
-        return
-    owner, previous = claim
-    if _client_data_dir[1] is owner:
-        _client_data_dir = previous
-        set_data_dir(previous[0])
+    """Undo `claim_client_data_dir`; the newest claim still held, or the XDG default, takes effect."""
+    for index, (owner, _) in enumerate(_data_dir_claims):
+        if owner is claim:
+            del _data_dir_claims[index]
+            set_data_dir(_data_dir_claims[-1][1] if _data_dir_claims else None)
+            return
 
 
 class DisallowedIntentsError(GatewayServerClosedConnectionError):
@@ -241,6 +238,13 @@ def _as_token_type(value: object) -> ResolvedTokenType | None:
             return "bearer"
         case _:
             return None
+
+
+def _token_account(token: str) -> Snowflake | None:
+    try:
+        return get_token_id(token)
+    except ValueError:
+        return None
 
 
 def _reprobe_delay(attempt: int) -> float:
@@ -549,10 +553,10 @@ class CordMCPEngine:
             bot_type = _as_token_type(getattr(self._bot, "token_type", None))
             if bot_type is not None:
                 known.append(("GatewayBot", bot_type))
-        if self._injected_rest and isinstance(self._rest_client, RESTClientImpl):
+        if self._injected_rest and self._rest_client is not None:
             rest_type = _as_token_type(self._rest_client.token_type)
             if rest_type is not None:
-                known.append(("RESTClientImpl", rest_type))
+                known.append((type(self._rest_client).__name__, rest_type))
         return known
 
     def _resolve_token_type(self) -> bool:
@@ -572,7 +576,7 @@ class CordMCPEngine:
         if len(injected) == 2 and injected[0][1] != injected[1][1]:
             msg = (
                 f"The injected GatewayBot was created for a {injected[0][1]} token and the injected "
-                f"RESTClientImpl for a {injected[1][1]} token; create both for the same token type."
+                f"{injected[1][0]} for a {injected[1][1]} token; create both for the same token type."
             )
             raise ValueError(msg)
         resolved = self._token_type or fallback_token_type(self._token)
@@ -583,6 +587,20 @@ class CordMCPEngine:
                     f"Create it with token_type={resolved.title()!r}."
                 )
                 raise ValueError(msg)
+        bot_token = getattr(self._bot, "token", None) if self._injected_bot else None
+        if (
+            resolved == "user"
+            and self._mode == "gateway"
+            and self._rest_client is not getattr(self._bot, "rest", None)
+            and isinstance(bot_token, str)
+            and _token_account(bot_token) != _token_account(self._token)
+        ):
+            # A user bot hands rotated tokens to the separate REST client, which must stay on one account.
+            msg = (
+                "The injected GatewayBot is logged in to another account than the configured token; "
+                "inject a GatewayBot and REST client of the same account."
+            )
+            raise ValueError(msg)
 
     def _start_injected_rest(self) -> None:
         # Only a client passed as rest_client; an injected bot starts and closes its own REST client.

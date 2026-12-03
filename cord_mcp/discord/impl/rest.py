@@ -829,7 +829,9 @@ class RESTClientImpl(rest_api.RESTClient):
         async with semaphore if semaphore is not None else contextlib.nullcontext():
             await self._pace_request(compiled_route)
             session = self._client_session
-            if self._close_event is None or session is None:
+            # A slot of the semaphore that a restart replaced does not count against the new limit.
+            stale_slot = semaphore is not None and semaphore is not self._request_semaphore
+            if self._close_event is None or session is None or stale_slot:
                 msg = "Cannot use an inactive REST client"
                 raise errors.ComponentStateConflictError(msg)
             yield session
@@ -1146,6 +1148,9 @@ class RESTClientImpl(rest_api.RESTClient):
         assert isinstance(raw_body, dict)
         body = typing.cast("data_binding.JSONObject", raw_body)
         body_retry_after = _parse_retry_after(body.get("retry_after"))
+        if body_retry_after is None and _is_used_up_bucket(resp_headers):
+            # Discord's own bucket headers explain this 429, so it is retried, not treated as an edge ban.
+            body_retry_after = _parse_retry_after(resp_headers.get("Retry-After")) or 0.0
         if body_retry_after is None:
             self._pause_for_edge_rate_limit(resp_headers)
             # This is most probably a Cloudflare ban, so just output the entire

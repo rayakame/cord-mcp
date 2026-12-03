@@ -245,6 +245,46 @@ class TestEventManagerImpl:
         assert ready_calls == create_manager._cache.mock_calls
         assert ready_calls
 
+    @pytest.mark.parametrize(
+        ("field", "clear"),
+        [
+            ("channels", "clear_guild_channels_for_guild"),
+            ("threads", "clear_threads_for_guild"),
+            ("voice_states", "clear_voice_states_for_guild"),
+        ],
+    )
+    @pytest.mark.parametrize("source", ["READY", "GUILD_CREATE event", "GUILD_CREATE cache only"])
+    @pytest.mark.parametrize("present", [True, False])
+    def test_complete_guild_collections_are_cleared_when_sent_empty(
+        self, event_manager_impl, shard, event_factory, deserialize_gateway_guild, field, clear, source, present
+    ):
+        gateway_guild = mock.Mock(
+            guild=mock.Mock(id=1),
+            channels=None,
+            emojis={},
+            stickers={},
+            soundboard_sounds={},
+            roles={},
+            members=None,
+            presences=None,
+            voice_states=None,
+            threads=None,
+        )
+        setattr(gateway_guild, field, {} if present else None)
+        deserialize_gateway_guild.return_value = gateway_guild
+        event_factory.deserialize_ready_event.return_value = mock.Mock(my_user=mock.Mock())
+        event_factory.deserialize_guild_available_event.return_value = gateway_guild
+        event_manager_impl._intents = intents.Intents.NONE
+        event_manager_impl._enabled_for_event = mock.Mock(return_value=source == "GUILD_CREATE event")
+        guild_payload = {"id": "1", "roles": [], "unavailable": False}
+
+        if source == "READY":
+            event_manager_impl.on_ready(shard, {"guilds": [guild_payload]})
+        else:
+            event_manager_impl.on_guild_create(shard, guild_payload)
+
+        assert getattr(event_manager_impl._cache, clear).call_args_list == ([mock.call(1)] if present else [])
+
     def test_on_ready_stateless(self, stateless_event_manager_impl, shard, event_factory):
         payload = {}
 

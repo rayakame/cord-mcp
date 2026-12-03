@@ -8,7 +8,13 @@ from typing import Any
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from cord_mcp.discord.errors import ClientHTTPResponseError, ForbiddenError, NotFoundError, RateLimitTooLongError
+from cord_mcp.discord.errors import (
+    ClientHTTPResponseError,
+    ForbiddenError,
+    NotFoundError,
+    RateLimitTooLongError,
+    UnauthorizedError,
+)
 from cord_mcp.discord.internal import routes
 from cord_mcp.mcp.server import create_mcp_server
 from cord_mcp.runtime.engine import CordMCPEngine
@@ -313,6 +319,37 @@ async def test_discovery_channel_details_permissions_roles_members_and_users(
     user_info = await call_tool_json(mcp_client, "get_user_info", {"user_id": str(SECOND_USER_ID)})
     assert user_info["id"] == str(SECOND_USER_ID)
     assert user_info["username"] == "thor"
+
+
+async def test_effective_permissions_resolve_the_account_before_reporting_is_self(
+    mcp_client: MCPTestClient, engine: CordMCPEngine, spec_rest_client: Any
+) -> None:
+    engine._me = None
+    spec_rest_client.fetch_my_user.reset_mock()
+
+    explicit_self = await call_tool_json(
+        mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID), "user_id": str(BOT_ID)}
+    )
+
+    assert explicit_self["is_self"] is True
+    assert explicit_self["is_bot_self"] is True
+    spec_rest_client.fetch_my_user.assert_awaited_once()
+
+
+async def test_effective_permissions_still_answer_when_the_account_cannot_be_resolved(
+    mcp_client: MCPTestClient, engine: CordMCPEngine, spec_rest_client: Any
+) -> None:
+    engine._me = None
+    spec_rest_client.fetch_my_user.side_effect = UnauthorizedError(
+        "https://discord.com/api/v10/users/@me", {}, b"", "401: Unauthorized"
+    )
+
+    explicit_self = await call_tool_json(
+        mcp_client, "get_effective_permissions", {"guild_id": str(GUILD_ID), "user_id": str(BOT_ID)}
+    )
+
+    assert explicit_self["is_self"] is False
+    assert explicit_self["user_id"] == str(BOT_ID)
 
 
 async def test_discovery_presences_voice_states_assets_soundboard_and_widget(
@@ -622,7 +659,7 @@ async def test_search_messages_bm25_filters_auto_backfill_and_store_stats(
                 limit=None,
                 period=None,
             ),
-            "Discord rate limited this request for 620s",
+            "Discord's rate limits would delay this request by 620s in total, more than the 300s",
         ),
         (
             ClientHTTPResponseError(

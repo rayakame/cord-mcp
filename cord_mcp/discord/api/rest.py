@@ -1691,6 +1691,10 @@ class RESTClient(traits.NetworkSettingsAware, abc.ABC):
             [`cord_mcp.discord.messages.MessageFlag.SUPPRESS_EMBEDS`][]. If you
             have [`cord_mcp.discord.permissions.Permissions.MANAGE_MESSAGES`][] permissions, you
             can use this call to suppress embeds on another user's message.
+        omit_allowed_mentions
+            If [`True`][], no `allowed_mentions` are sent, and `mentions_everyone`,
+            `mentions_reply`, `user_mentions` and `role_mentions` are ignored.
+            Pass it with `flags` alone to edit another user's message.
 
         Returns
         -------

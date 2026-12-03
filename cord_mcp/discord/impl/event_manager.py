@@ -182,7 +182,7 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
         if guild:
             self._cache.update_guild(guild)
 
-        if channels:
+        if channels is not None:
             self._cache.clear_guild_channels_for_guild(guild_id)
             for channel in channels.values():
                 self._cache.set_guild_channel(channel)
@@ -222,12 +222,12 @@ class EventManagerImpl(event_manager_base.EventManagerBase):
             for presence in presences.values():
                 self._cache.set_presence(presence)
 
-        if voice_states:
+        if voice_states is not None:
             self._cache.clear_voice_states_for_guild(guild_id)
             for voice_state in voice_states.values():
                 self._cache.set_voice_state(voice_state)
 
-        if threads:
+        if threads is not None:
             self._cache.clear_threads_for_guild(guild_id)
             for thread in threads.values():
                 self._cache.set_thread(thread)

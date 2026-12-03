@@ -825,21 +825,23 @@ class RESTBucketManager:
         cord_mcp.discord.errors.RateLimitTooLongError
             If the pause lasts longer than `max_rate_limit`.
         """
-        reset_at = self._global_ratelimit.reset_at
-        if reset_at is not None:
-            now = time.time()
-            if reset_at - now > self._max_rate_limit:
-                raise errors.RateLimitTooLongError(
-                    route=compiled_route,
-                    is_global=True,
-                    retry_after=reset_at - now,
-                    max_retry_after=self._max_rate_limit,
-                    reset_at=reset_at,
-                    limit=None,
-                    period=None,
-                )
+        global_ratelimit = self._global_ratelimit
+        while global_ratelimit.throttle_task is not None:
+            reset_at = global_ratelimit.reset_at
+            if reset_at is not None:
+                now = time.time()
+                if reset_at - now > self._max_rate_limit:
+                    raise errors.RateLimitTooLongError(
+                        route=compiled_route,
+                        is_global=True,
+                        retry_after=reset_at - now,
+                        max_retry_after=self._max_rate_limit,
+                        reset_at=reset_at,
+                        limit=None,
+                        period=None,
+                    )
 
-        await self._global_ratelimit.acquire()
+            await global_ratelimit.acquire()
 
     def throttle(self, retry_after: float) -> None:
         """Pause all requests through this manager, e.g. after a global or Cloudflare rate limit.
@@ -851,7 +853,13 @@ class RESTBucketManager:
         retry_after
             How long to throttle for.
         """
-        reset_at = self._global_ratelimit.reset_at
+        global_ratelimit = self._global_ratelimit
+        reset_at = global_ratelimit.reset_at
         if reset_at is not None and reset_at >= time.time() + retry_after:
             return
-        self._global_ratelimit.throttle(retry_after)
+        global_ratelimit.throttle(retry_after)
+        # Requests queued under the shorter pause must check the new one against max_rate_limit.
+        while global_ratelimit.queue:
+            waiter = global_ratelimit.queue.pop(0)
+            if not waiter.done():
+                waiter.set_result(None)

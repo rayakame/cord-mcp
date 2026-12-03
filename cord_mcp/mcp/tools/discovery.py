@@ -296,15 +296,19 @@ def register_discovery_tools(server: MCPServer[Any], get_engine: EngineGetter) -
                 raise ValueError(msg)
 
         perms = await engine.get_effective_permissions(gid, uid, channel_id=cid)
+        me = engine.me
+        if me is None and uid is not None:
+            with contextlib.suppress(Exception):
+                me = await engine.rest.fetch_my_user()
         resolved_uid: str | None
         if uid is not None:
             resolved_uid = str(int(uid))
-        elif engine.me is not None:
-            resolved_uid = str(int(engine.me.id))
+        elif me is not None:
+            resolved_uid = str(int(me.id))
         else:
             resolved_uid = None
 
-        is_self = uid is None or (engine.me is not None and uid == engine.me.id)
+        is_self = uid is None or (me is not None and uid == me.id)
         return {
             "guild_id": str(int(gid)),
             "user_id": resolved_uid,

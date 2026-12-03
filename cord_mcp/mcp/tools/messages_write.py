@@ -7,7 +7,9 @@ import msgspec
 from cord_mcp.discord import serde
 from cord_mcp.discord.components import COMPONENT_V2_TYPES
 from cord_mcp.discord.emojis import CustomEmoji, Emoji
+from cord_mcp.discord.errors import ForbiddenError
 from cord_mcp.discord.messages import Message, MessageFlag
+from cord_mcp.discord.snowflakes import Snowflake
 from cord_mcp.mcp.common import EngineGetter, register_tool
 from cord_mcp.mcp.protocol import MCPServer
 from cord_mcp.runtime.converters import (
@@ -24,6 +26,7 @@ from cord_mcp.runtime.converters import (
 )
 from cord_mcp.runtime.engine import CordMCPEngine
 from cord_mcp.runtime.serializers import serialize_stored_message
+from cord_mcp.store.models import StoredMessage
 
 __all__ = ["register_messages_write_tools"]
 
@@ -36,6 +39,18 @@ def _emoji_store_key(emoji: Emoji | str) -> str:
 
 def _token_label(engine: CordMCPEngine) -> str:
     return "OAuth2 bearer tokens" if engine.token_type == "bearer" else "User tokens"
+
+
+async def _known_author_id(
+    engine: CordMCPEngine, stored: StoredMessage | None, channel_id: Snowflake, message_id: Snowflake
+) -> int | None:
+    if stored is not None:
+        return stored.author_id
+    try:
+        return int((await engine.rest.fetch_message(channel_id, message_id)).author.id)
+    except ForbiddenError:
+        # Reading a message needs READ_MESSAGE_HISTORY, editing one's own does not; Discord rejects foreign ones itself.
+        return None
 
 
 async def _index_and_serialize(engine: CordMCPEngine, msg: Message, guild_id: int | None) -> dict[str, Any]:
@@ -276,12 +291,8 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         )
         if engine.token_type in ("user", "bearer") and not flags_only:
             me = engine.me or await engine.rest.fetch_my_user()
-            existing_author_id = (
-                stored_existing.author_id
-                if stored_existing is not None
-                else (await engine.rest.fetch_message(cid, mid)).author.id
-            )
-            if existing_author_id != me.id:
+            existing_author_id = await _known_author_id(engine, stored_existing, cid, mid)
+            if existing_author_id is not None and existing_author_id != me.id:
                 msg = f"{_token_label(engine)} can only edit messages authored by the authenticated account."
                 raise ValueError(msg)
         existing_is_v2 = bool(
@@ -511,10 +522,8 @@ def register_messages_write_tools(server: MCPServer[Any], get_engine: EngineGett
         if engine.token_type in ("user", "bearer"):
             me = engine.me or await engine.rest.fetch_my_user()
             stored = await engine.store.get_message(int(mid)) if engine.store.is_open else None
-            author_id = (
-                stored.author_id if stored is not None else (await engine.rest.fetch_message(cid, mid)).author.id
-            )
-            if author_id != me.id:
+            author_id = await _known_author_id(engine, stored, cid, mid)
+            if author_id is not None and author_id != me.id:
                 msg = f"{_token_label(engine)} can only end polls on messages authored by the authenticated account."
                 raise ValueError(msg)
 

@@ -2485,11 +2485,13 @@ class TestRESTClientImplAsync:
         assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "Bot token"
 
     @hikari_test_helpers.timeout()
-    async def test_request_sends_raw_token_for_user_tokens(self, rest_client, exit_exception):
+    async def test_request_sends_raw_token_for_user_tokens(self, rest_client, exit_exception, monkeypatch, tmp_path):
         route = routes.Route("GET", "/something/{channel}/somewhere").compile(channel=123)
         rest_client._client_session.request.side_effect = exit_exception
         rest_client._token_type = applications.TokenType.USER
         rest_client.set_token("token")
+        monkeypatch.setattr(rest.client_properties_impl, "_cached", None)
+        monkeypatch.setattr(rest.client_properties_impl, "_data_dir", tmp_path)
 
         with pytest.raises(exit_exception):
             await rest_client._request(route)

@@ -1149,6 +1149,10 @@ class GatewayShardImpl(shard.GatewayShard):
                         break
 
         except BaseException:
+            for task in lifetime_tasks:
+                # Superseded by the error raised here; asyncio would log it as never retrieved.
+                if task.done() and not task.cancelled():
+                    task.exception()
             await aio.cancel_and_wait(lifetime_tasks)
             raise
 

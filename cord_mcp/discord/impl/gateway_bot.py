@@ -80,9 +80,15 @@ def _validate_activity(activity: serde.UnsetNoneOr[presences.Activity]) -> None:
         )
 
 
-async def _join_shard(shard: gateway_shard.GatewayShard) -> None:
+def _validate_status(status: serde.UnsetOr[presences.Status], *, is_user: bool) -> None:
+    if status is presences.Status.UNKNOWN and not is_user:
+        msg = "Status.UNKNOWN is only valid for user tokens"
+        raise ValueError(msg)
+
+
+async def _join_shard(shard: gateway_shard.GatewayShard, closing_event: asyncio.Event) -> None:
     # Runs a loop iteration after GatewayBot.join() was called, when a close may have finished already.
-    if shard.is_alive:
+    if shard.is_alive or not closing_event.is_set():
         await shard.join()
 
 
@@ -726,12 +732,15 @@ class GatewayBot(traits.GatewayBotAware):
 
     @typing.override
     async def join(self) -> None:
-        if not self._closed_event:
+        if not self._closed_event or not self._closing_event:
             msg = "Cannot wait for an inactive bot to join"
             raise errors.ComponentStateConflictError(msg)
 
+        # A shard closed outside a bot close would leave join() waiting forever; its own join() raises instead.
+        closing_event = self._closing_event
         await aio.first_completed(
-            self._closed_event.wait(), *(_join_shard(s) for s in self._shards.values() if s.is_alive)
+            self._closed_event.wait(),
+            *(_join_shard(s, closing_event) for s in self._shards.values() if s.is_alive or not closing_event.is_set()),
         )
 
     def listen(
@@ -821,7 +830,7 @@ class GatewayBot(traits.GatewayBotAware):
         large_threshold: int = 250,
         loop_factory: typing.Callable[[], asyncio.AbstractEventLoop] | None = None,
         propagate_interrupts: bool = False,
-        status: presences.Status = presences.Status.ONLINE,
+        status: serde.UnsetOr[presences.Status] = msgspec.UNSET,
         shard_ids: typing.Sequence[int] | None = None,
         shard_count: int | None = None,
         startup_window_delay: int = 5,
@@ -916,6 +925,9 @@ class GatewayBot(traits.GatewayBotAware):
             The time in seconds to wait in between shard startup windows.
         status
             The initial status to show for the user presence on startup.
+            Defaults to online for bot tokens; user tokens keep the account's
+            current status unless one is passed. `Status.UNKNOWN` is only
+            valid for user tokens.
 
         Raises
         ------
@@ -926,7 +938,8 @@ class GatewayBot(traits.GatewayBotAware):
         TypeError
             If `shard_ids` is passed without `shard_count`.
         ValueError
-            If `startup_window_delay` is less than 5 seconds.
+            If `startup_window_delay` is less than 5 seconds, or `status` is
+            `Status.UNKNOWN` for a bot token.
         """
         if self._closed_event:
             msg = "bot is already running"
@@ -1010,7 +1023,7 @@ class GatewayBot(traits.GatewayBotAware):
         large_threshold: int = 250,
         shard_ids: typing.Sequence[int] | None = None,
         shard_count: int | None = None,
-        status: presences.Status = presences.Status.ONLINE,
+        status: serde.UnsetOr[presences.Status] = msgspec.UNSET,
         startup_window_delay: int = 5,
     ) -> None:
         """Start the bot, wait for all shards to become ready, and then return.
@@ -1053,13 +1066,17 @@ class GatewayBot(traits.GatewayBotAware):
             The time in seconds to wait in between shard startup windows.
         status
             The initial status to show for the user presence on startup.
+            Defaults to online for bot tokens; user tokens keep the account's
+            current status unless one is passed. `Status.UNKNOWN` is only
+            valid for user tokens.
 
         Raises
         ------
         TypeError
             If `shard_ids` is passed without `shard_count`.
         ValueError
-            If `startup_window_delay` is less than 5 seconds.
+            If `startup_window_delay` is less than 5 seconds, or `status` is
+            `Status.UNKNOWN` for a bot token.
         cord_mcp.discord.errors.ComponentStateConflictError
             If bot is already running.
         """
@@ -1076,10 +1093,11 @@ class GatewayBot(traits.GatewayBotAware):
             raise ValueError(msg)
 
         _validate_activity(activity)
+        _validate_status(status, is_user=self._is_user)
 
-        if self._is_user and status is presences.Status.ONLINE:
+        if status is msgspec.UNSET:
             # User clients send "unknown" so the account keeps its current status instead of being forced online.
-            status = presences.Status.UNKNOWN
+            status = presences.Status.UNKNOWN if self._is_user else presences.Status.ONLINE
 
         start_time = time.time()
         self._closed_event = asyncio.Event()
@@ -1408,6 +1426,7 @@ class GatewayBot(traits.GatewayBotAware):
     ) -> None:
         self._check_if_alive()
         _validate_activity(activity)
+        _validate_status(status, is_user=self._is_user)
 
         coros = [
             s.update_presence(status=status, activity=activity, idle_since=idle_since, afk=afk)

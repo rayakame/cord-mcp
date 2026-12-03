@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import datetime
 import functools
+import gc
 import threading
 import typing
 from unittest import mock
@@ -305,6 +306,36 @@ class TestConnectTaskOwnership:
         finally:
             await client.close()
 
+        assert _other_tasks() == []
+
+    @hikari_test_helpers.timeout()
+    async def test_failed_handshake_write_retrieves_the_error_of_a_finished_poll(
+        self, gateway: FakeGateway, token_type: applications.TokenType
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        unhandled: list[str] = []
+        loop.set_exception_handler(lambda _loop, context: unhandled.append(context["message"]))
+
+        async def handler(transport: FakeTransport, data: dict[str, object]) -> None:
+            if data["op"] != 2:
+                return
+            if len(gateway.transports) == 1:
+                transport.queue.put_nowait(errors.GatewayServerClosedConnectionError("closed", 4000, True))
+                await asyncio.wait([task for task in asyncio.all_tasks() if task.get_name() == "poll events (shard 0)"])
+                raise ConnectionResetError("write failed")
+            transport.dispatch("READY", _ready([]))
+
+        gateway.handlers.append(handler)
+        client = _make_shard(token_type)
+        try:
+            await client.start()
+            await client.close()
+            gc.collect()
+        finally:
+            loop.set_exception_handler(None)
+
+        assert len(gateway.transports) == 2
+        assert unhandled == []
         assert _other_tasks() == []
 
     @hikari_test_helpers.timeout()
@@ -1166,7 +1197,7 @@ async def test_connected_and_disconnected_events_stay_paired(
     for _ in range(10):
         await asyncio.sleep(0)
 
-    assert events.count("connected") == events.count("disconnected")
+    assert events == ["connected", "disconnected"] * (len(events) // 2)
     assert all(transport.close_code is not None for transport in gateway.transports)
     assert _other_tasks() == []
 
@@ -1357,4 +1388,21 @@ async def test_bot_join_while_a_connected_listener_closes_the_bot(gateway: FakeG
 
     await asyncio.wait(listeners)
     assert not bot.is_alive
+    assert _other_tasks() == []
+
+
+@pytest.mark.asyncio
+@hikari_test_helpers.timeout()
+async def test_bot_join_after_its_only_shard_was_closed_reports_the_conflict(gateway: FakeGateway) -> None:
+    gateway.handlers.append(_bot_session)
+    bot = _make_bot()
+    await bot.start()
+    try:
+        await bot.shards[0].close()
+        async with asyncio.timeout(1):
+            with pytest.raises(errors.ComponentStateConflictError):
+                await bot.join()
+    finally:
+        await bot.close()
+
     assert _other_tasks() == []

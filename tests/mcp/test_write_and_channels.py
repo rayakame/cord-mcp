@@ -10,6 +10,7 @@ import pytest
 
 from cord_mcp.discord.channels import ChannelFlag, PermissionOverwriteType
 from cord_mcp.discord.emojis import CustomEmoji
+from cord_mcp.discord.errors import ForbiddenError
 from cord_mcp.discord.files import Bytes
 from cord_mcp.discord.impl import config as config_impl
 from cord_mcp.discord.impl.rest import RESTClientImpl
@@ -366,6 +367,45 @@ async def test_edit_message_user_token_allows_own_message(
     )
 
     assert result["id"] == str(MSG_TARGET_ID)
+
+
+@pytest.mark.parametrize("token_type", ["user", "bearer"])
+async def test_edit_message_user_token_leaves_unreadable_authors_to_discord(
+    mcp_client: MCPTestClient,
+    spec_rest_client: Any,
+    engine: CordMCPEngine,
+    sample_entities: dict[str, Any],
+    token_type: str,
+) -> None:
+    engine._token_type = token_type  # type: ignore[assignment]
+    spec_rest_client.fetch_message.side_effect = ForbiddenError(
+        url="https://discord.com/api/v10/channels/1/messages/2", headers={}, raw_body=b"", message="Missing Access"
+    )
+    spec_rest_client.edit_message.return_value = sample_entities["msg_target"]
+
+    result = await call_tool_json(
+        mcp_client,
+        "edit_message",
+        {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_TARGET_ID), "content": "mine"},
+    )
+
+    assert result["id"] == str(MSG_TARGET_ID)
+    spec_rest_client.edit_message.assert_awaited_once()
+
+
+async def test_end_poll_user_token_leaves_unreadable_authors_to_discord(
+    mcp_client: MCPTestClient, spec_rest_client: Any, engine: CordMCPEngine, sample_entities: dict[str, Any]
+) -> None:
+    engine._token_type = "user"
+    spec_rest_client.fetch_message.side_effect = ForbiddenError(
+        url="https://discord.com/api/v10/channels/1/messages/2", headers={}, raw_body=b"", message="Missing Access"
+    )
+    spec_rest_client.end_poll.return_value = sample_entities["msg_poll"]
+
+    own = await call_tool_json(mcp_client, "end_poll", {"channel_id": str(CH_TEXT_ID), "message_id": str(MSG_POLL_ID)})
+
+    assert own["id"] == str(MSG_POLL_ID)
+    spec_rest_client.end_poll.assert_awaited_once()
 
 
 async def test_end_poll_user_token_checks_author(

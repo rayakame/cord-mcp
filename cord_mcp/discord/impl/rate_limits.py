@@ -254,8 +254,11 @@ class ManualRateLimiter(BurstRateLimiter):
         """
         _LOGGER.warning("you are being globally rate limited for %ss", retry_after)
 
-        self.reset_at = time.time() + retry_after
-        await asyncio.sleep(retry_after)
+        now = time.time()
+        # Requests were already admitted against the deadline throttle() published; a late start must not move it.
+        if self.reset_at is None:
+            self.reset_at = now + retry_after
+        await asyncio.sleep(max(self.reset_at - now, 0.0))
         self.reset_at = None
 
         while self.queue:

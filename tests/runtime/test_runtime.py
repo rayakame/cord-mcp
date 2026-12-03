@@ -16,6 +16,7 @@ import pytest
 
 from cord_mcp.config import CordMCPConfig
 from cord_mcp.discord import serde
+from cord_mcp.discord.api.rest import RESTClient
 from cord_mcp.discord.applications import TokenType
 from cord_mcp.discord.audit_logs import AuditLogChange, AuditLogEntry, AuditLogEventType, MessageDeleteEntryInfo
 from cord_mcp.discord.auto_mod import (
@@ -1576,6 +1577,53 @@ async def test_injected_bot_and_rest_client_of_different_types_are_rejected_in_a
     assert rest.is_alive is False
 
 
+async def test_injected_rest_client_reports_its_token_type_through_the_interface() -> None:
+    rest = MagicMock(spec=RESTClient)
+    rest.token_type = TokenType.USER
+    rest.fetch_my_user = AsyncMock(return_value=_make_own_user())
+
+    cfg = CordMCPConfig(token="a.b.c", mode="rest", db_path=":memory:")
+    async with CordMCPEngine(cfg, rest_client=rest) as engine:
+        assert engine.token_type == "user"
+
+
+async def test_injected_rest_client_reporting_another_type_than_an_explicit_type_is_rejected() -> None:
+    rest = MagicMock(spec=RESTClient)
+    rest.token_type = TokenType.USER
+
+    cfg = CordMCPConfig(token="a.b.c", token_type="bot", mode="rest", db_path=":memory:")
+    with pytest.raises(ValueError, match="was created for a user token"):
+        await CordMCPEngine(cfg, rest_client=rest).start()
+
+    rest.set_token.assert_not_called()
+
+
+def _user_token(account_id: int, rest: str) -> str:
+    return f"{base64.b64encode(str(account_id).encode()).decode().rstrip('=')}.{rest}"
+
+
+async def test_injected_user_bot_of_another_account_is_rejected_before_its_token_reaches_the_rest_client() -> None:
+    separate_rest = MagicMock()
+    separate_rest.fetch_my_user = AsyncMock(return_value=_make_own_user())
+    bot = FakeGatewayBot(rest=MagicMock(), cache=FakeCache(), me=_make_own_user(), token_type=TokenType.USER)
+    bot.is_alive = True
+    bot.token = _user_token(111111111111111111, "AAAAAA.account-a")  # type: ignore[attr-defined]
+
+    cfg = CordMCPConfig(
+        token=_user_token(222222222222222222, "AAAAAA.account-b"),
+        token_type="user",
+        mode="gateway",
+        db_path=":memory:",
+    )
+    engine = CordMCPEngine(cfg, rest_client=separate_rest, gateway_bot=bot)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="another account"):
+        await engine.start()
+
+    separate_rest.set_token.assert_not_called()
+    assert bot.token_refresh_listeners == []
+    assert bot._listeners == []
+
+
 async def test_injected_user_bot_keeps_one_rotation_listener_across_restarts() -> None:
     rest = MagicMock()
     rest.fetch_my_user = AsyncMock(return_value=_make_own_user())
@@ -1597,13 +1645,16 @@ async def test_engine_adopts_the_token_of_an_injected_bot_that_rotated_before_st
     separate_rest.fetch_my_user = AsyncMock(return_value=_make_own_user())
     bot = FakeGatewayBot(rest=MagicMock(), cache=FakeCache(), me=_make_own_user(), token_type=TokenType.USER)
     bot.is_alive = True
-    bot.token = "rotated.token.value"  # type: ignore[attr-defined]
+    rotated = _user_token(111111111111111111, "BBBBBB.rotated")
+    bot.token = rotated  # type: ignore[attr-defined]
 
-    cfg = CordMCPConfig(token="old.token.value", token_type="user", mode="gateway", db_path=":memory:")
+    cfg = CordMCPConfig(
+        token=_user_token(111111111111111111, "AAAAAA.old"), token_type="user", mode="gateway", db_path=":memory:"
+    )
     async with CordMCPEngine(cfg, rest_client=separate_rest, gateway_bot=bot) as engine:  # type: ignore[arg-type]
         assert (await engine.get_status())["token_rotated"] is True
-        separate_rest.set_token.assert_called_once_with("rotated.token.value")
-        assert engine._create_gateway_bot(Intents.ALL).token == "rotated.token.value"
+        separate_rest.set_token.assert_called_once_with(rotated)
+        assert engine._create_gateway_bot(Intents.ALL).token == rotated
 
 
 async def test_bot_gateway_keeps_the_bot_transport_defaults() -> None:
@@ -1665,11 +1716,17 @@ async def test_cancelled_start_closes_the_rest_client_a_starting_bot_opened(monk
     cfg = CordMCPConfig(token="a.b.c", token_type="bot", mode="gateway", db_path=":memory:", startup_sync_timeout=0)
 
     starting = asyncio.create_task(CordMCPEngine(cfg).start())
-    await started.wait()
+    opened = asyncio.create_task(started.wait())
+    done, _ = await asyncio.wait({starting, opened}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+    opened.cancel()
+    if starting in done:
+        await starting
+        pytest.fail("startup returned without opening the REST client")
     starting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await starting
 
+    assert opened in done
     assert rest.is_alive is False
 
 
@@ -1800,7 +1857,7 @@ async def test_engine_sets_client_data_dir_per_start_and_restores_it(tmp_path, m
     from cord_mcp.discord.impl import client_properties
 
     monkeypatch.setattr(client_properties, "_data_dir", None)
-    monkeypatch.setattr("cord_mcp.runtime.engine._client_data_dir", (None, None))
+    monkeypatch.setattr("cord_mcp.runtime.engine._data_dir_claims", [])
 
     def _engine(name: str) -> CordMCPEngine:
         rest_mock = MagicMock()
@@ -1823,7 +1880,14 @@ async def test_engine_sets_client_data_dir_per_start_and_restores_it(tmp_path, m
     await first.close()
     assert client_properties._data_dir == tmp_path / "second"
     await second.close()
+    assert client_properties._data_dir is None
+
+    await first.start()
+    await second.start()
+    await second.close()
     assert client_properties._data_dir == tmp_path / "first"
+    await first.close()
+    assert client_properties._data_dir is None
 
 
 def _inconclusive(reason: str = "Discord answered HTTP 503 (InternalServerError)") -> TokenResolutionError:

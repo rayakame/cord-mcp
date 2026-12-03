@@ -248,7 +248,7 @@ def test_check_token_honours_the_root_db_path(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     monkeypatch.setattr(client_properties, "_data_dir", None)
-    monkeypatch.setattr("cord_mcp.runtime.engine._client_data_dir", (None, None))
+    monkeypatch.setattr("cord_mcp.runtime.engine._data_dir_claims", [])
     monkeypatch.delenv("CORD_MCP_DB_PATH", raising=False)
     discord = _CheckDiscord(monkeypatch, user=(make_bot_user(), []))
     db_path = tmp_path / "state" / "messages.db"
@@ -265,7 +265,7 @@ async def test_check_token_keeps_client_state_next_to_the_database(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     monkeypatch.setattr(client_properties, "_data_dir", None)
-    monkeypatch.setattr("cord_mcp.runtime.engine._client_data_dir", (None, None))
+    monkeypatch.setattr("cord_mcp.runtime.engine._data_dir_claims", [])
     monkeypatch.setenv("CORD_MCP_DB_PATH", str(tmp_path / "state" / "messages.db"))
     discord = _CheckDiscord(monkeypatch, user=(make_bot_user(), []))
 

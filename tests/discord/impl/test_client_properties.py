@@ -199,18 +199,24 @@ class TestGetClientProperties:
 
     async def test_a_caller_that_gives_up_does_not_cancel_the_scrape(self, monkeypatch) -> None:
         calls: list[None] = []
+        scraped = asyncio.Event()
 
-        async def slow_fetch_values() -> tuple[int | None, int | None]:
+        async def held_fetch_values() -> tuple[int | None, int | None]:
             calls.append(None)
-            await asyncio.sleep(0.2)
+            await scraped.wait()
             return 1234, 142
 
-        monkeypatch.setattr(client_properties, "_fetch_values", slow_fetch_values)
+        monkeypatch.setattr(client_properties, "_fetch_values", held_fetch_values)
 
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.05):
                 await client_properties.get_client_properties()
-        await asyncio.sleep(0.3)
+        refresh = client_properties._refresh_task
+        assert refresh is not None
+        assert not refresh.done()
+        scraped.set()
+        async with asyncio.timeout(5):
+            await refresh
 
         assert client_properties._cached is not None
         assert client_properties._cached.build_number == 1234
@@ -388,6 +394,12 @@ class TestLocalTimezone:
 
     def test_falls_back_to_localtime_symlink(self, isolated):
         (isolated / "timezone").write_text("not a zone\n")
+        (isolated / "localtime").symlink_to("../usr/share/zoneinfo/Australia/Sydney")
+
+        assert client_properties._local_timezone() == "Australia/Sydney"
+
+    def test_skips_a_timezone_file_that_is_not_utf8(self, isolated):
+        (isolated / "timezone").write_bytes(b"Europe/Berl\xffin\n")
         (isolated / "localtime").symlink_to("../usr/share/zoneinfo/Australia/Sydney")
 
         assert client_properties._local_timezone() == "Australia/Sydney"

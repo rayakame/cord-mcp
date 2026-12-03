@@ -63,8 +63,9 @@ def format_discord_exception(exc: BaseException) -> str:
         msg_part = getattr(exc, "message", None) or str(exc)
         return f"Discord 400 Bad Request{code_part}: {msg_part}.{extra}"
     if isinstance(exc, discord_errors.RateLimitTooLongError):
+        # retry_after can be the sum of several used-up bucket waits, not one delay Discord asked for.
         return (
-            f"Discord rate limited this request for {exc.retry_after:.0f}s, longer than the "
+            f"Discord's rate limits would delay this request by {exc.retry_after:.0f}s in total, more than the "
             f"{exc.max_retry_after:.0f}s this server waits (route {exc.route}). Try again later."
         )
     if isinstance(exc, discord_errors.HTTPResponseError) and int(exc.status) == 429:

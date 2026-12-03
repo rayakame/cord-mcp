@@ -368,7 +368,10 @@ class TestCancelAndWait:
         failed.set_exception(FileNotFoundError("ignored"))
         pending = loop.create_future()
 
-        await aio.cancel_and_wait((done, failed, pending))
+        try:
+            await aio.cancel_and_wait((done, failed, pending))
+        finally:
+            assert isinstance(failed.exception(), FileNotFoundError)
 
         assert done.result() == 1
         assert pending.cancelled()
@@ -529,7 +532,10 @@ class TestWaitForListeners:
             waiter.cancel()
         await asyncio.wait((waiter,))
 
-        assert waiter.cancelled() is (end == "cancel")
+        if end == "cancel":
+            assert waiter.cancelled()
+        else:
+            assert waiter.result() is None
         assert not listeners[0].done()
         listeners[0].cancel()
         await asyncio.wait(listeners)
@@ -626,7 +632,8 @@ class TestWaitForListeners:
         for _ in range(5):
             await asyncio.sleep(0)
         release.set()
-        await asyncio.wait((waiter, *listener_tasks))
+        await waiter
+        await asyncio.wait(listener_tasks)
 
         assert seen == [None if stop_done else owner]
         assert aio.waiting_owner() is None

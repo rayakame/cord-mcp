@@ -90,7 +90,7 @@ def _timezone_candidates() -> Iterator[str]:
     try:
         with open(_TIMEZONE_FILE, encoding="utf-8") as file:
             yield file.read().strip()
-    except OSError:
+    except OSError, UnicodeDecodeError:
         pass
     try:
         yield os.readlink(_LOCALTIME_LINK)

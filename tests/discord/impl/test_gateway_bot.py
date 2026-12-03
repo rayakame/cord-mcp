@@ -26,6 +26,7 @@ import sys
 import warnings
 from unittest import mock
 
+import msgspec
 import pytest
 
 from cord_mcp.discord import applications, errors, presences, serde, snowflakes
@@ -528,6 +529,7 @@ class TestGatewayBot:
     @pytest.mark.asyncio
     async def test_join(self, bot, event_manager):
         bot._closed_event = mock.AsyncMock()
+        bot._closing_event = asyncio.Event()
 
         await bot.join()
 
@@ -535,8 +537,10 @@ class TestGatewayBot:
 
     @pytest.mark.asyncio
     @hikari_test_helpers.timeout()
-    async def test_join_skips_shards_that_are_not_alive(self, bot):
+    async def test_join_while_closing_skips_shards_that_are_not_alive(self, bot):
         bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        bot._closing_event.set()
         alive = mock.Mock(is_alive=True, join=mock.AsyncMock())
         closed = mock.Mock(is_alive=False, join=mock.AsyncMock(side_effect=errors.ComponentStateConflictError("")))
         bot._shards = {0: closed, 1: alive}
@@ -548,16 +552,36 @@ class TestGatewayBot:
 
     @pytest.mark.asyncio
     @hikari_test_helpers.timeout()
-    async def test_join_when_a_shard_stops_before_its_join_runs(self, bot):
+    async def test_join_when_close_stops_a_shard_before_its_join_runs(self, bot):
         bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
         shard = mock.Mock(is_alive=True, join=mock.AsyncMock(side_effect=errors.ComponentStateConflictError("")))
         bot._shards = {0: shard}
 
         joining = asyncio.create_task(bot.join(), eager_start=True)
+        bot._closing_event.set()
         shard.is_alive = False
         await joining
 
         shard.join.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stops", ["before join", "before its join runs"])
+    @hikari_test_helpers.timeout()
+    async def test_join_with_a_shard_closed_while_the_bot_is_not_closing(self, bot, stops):
+        bot._closed_event = asyncio.Event()
+        bot._closing_event = asyncio.Event()
+        shard = mock.Mock(
+            is_alive=stops == "before its join runs",
+            join=mock.AsyncMock(side_effect=errors.ComponentStateConflictError("inactive shard")),
+        )
+        bot._shards = {0: shard}
+
+        joining = asyncio.create_task(bot.join(), eager_start=True)
+        shard.is_alive = False
+
+        with pytest.raises(errors.ComponentStateConflictError, match="inactive shard"):
+            await joining
 
     @pytest.mark.asyncio
     async def test_join_when_not_running(self, bot, event_manager):
@@ -727,6 +751,20 @@ class TestGatewayBot:
         handle_interrupts.assert_called_once_with(enabled=False, loop=loop, propagate_interrupts=False)
         handle_interrupts.return_value.assert_used_once()
 
+    def test_run_leaves_the_default_status_to_start(self, bot):
+        stack = contextlib.ExitStack()
+        start_function = stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "start", new=mock.Mock()))
+        stack.enter_context(mock.patch.object(bot_impl.GatewayBot, "join", new=mock.Mock()))
+        stack.enter_context(
+            mock.patch.object(signals, "handle_interrupts", return_value=hikari_test_helpers.ContextManagerMock())
+        )
+        stack.enter_context(mock.patch.object(aio, "get_or_make_loop"))
+
+        with stack:
+            bot.run(close_loop=False, enable_signal_handlers=False)
+
+        assert start_function.call_args.kwargs["status"] is msgspec.UNSET
+
     def test_run_finishes_the_interrupted_task_before_destroying_the_loop(self, bot, caplog):
         loop = asyncio.new_event_loop()
         joins = []
@@ -772,6 +810,15 @@ class TestGatewayBot:
 
         with pytest.raises(errors.ComponentStateConflictError):
             await bot.start()
+
+    @pytest.mark.asyncio
+    async def test_start_with_unknown_status_for_bot_token(self, bot, rest, event_manager):
+        with pytest.raises(ValueError, match="only valid for user tokens"):
+            await bot.start(status=presences.Status.UNKNOWN)
+
+        assert not bot.is_alive
+        rest.start.assert_not_called()
+        event_manager.dispatch.assert_not_called()
 
     def test__handle_rotated_token(self, bot):
         bot._rest = mock.Mock()
@@ -886,10 +933,12 @@ class TestGatewayBot:
         ("token_type", "status", "expected"),
         [
             (applications.TokenType.USER, None, presences.Status.UNKNOWN),
-            (applications.TokenType.USER, presences.Status.ONLINE, presences.Status.UNKNOWN),
+            (applications.TokenType.USER, presences.Status.ONLINE, presences.Status.ONLINE),
             (applications.TokenType.USER, presences.Status.IDLE, presences.Status.IDLE),
+            (applications.TokenType.USER, presences.Status.UNKNOWN, presences.Status.UNKNOWN),
             (applications.TokenType.BOT, None, presences.Status.ONLINE),
             (applications.TokenType.BOT, presences.Status.ONLINE, presences.Status.ONLINE),
+            (applications.TokenType.BOT, presences.Status.IDLE, presences.Status.IDLE),
         ],
     )
     @pytest.mark.asyncio
@@ -1267,6 +1316,23 @@ class TestGatewayBot:
         shard0.update_presence.assert_called_once_with(status=status, activity=activity, idle_since=idle_since, afk=afk)
         shard1.update_presence.assert_called_once_with(status=status, activity=activity, idle_since=idle_since, afk=afk)
         shard2.update_presence.assert_called_once_with(status=status, activity=activity, idle_since=idle_since, afk=afk)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token_type", [applications.TokenType.BOT, applications.TokenType.USER])
+    async def test_update_presence_with_unknown_status(self, bot, token_type):
+        bot._token_type = token_type
+        bot._is_user = token_type is applications.TokenType.USER
+        shard = mock.Mock(update_presence=mock.AsyncMock())
+        bot._shards = {0: shard}
+
+        with mock.patch.object(bot_impl.GatewayBot, "_check_if_alive"):
+            if bot._is_user:
+                await bot.update_presence(status=presences.Status.UNKNOWN)
+            else:
+                with pytest.raises(ValueError, match="only valid for user tokens"):
+                    await bot.update_presence(status=presences.Status.UNKNOWN)
+
+        assert shard.update_presence.called is bot._is_user
 
     @pytest.mark.asyncio
     async def test_update_voice_state(self, bot):
