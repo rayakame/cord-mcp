@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from cord_mcp.discord.impl.client_properties import set_data_dir
 from cord_mcp.token import ResolvedTokenType, TokenTypeSetting
 
 type ConnectionMode = Literal["gateway", "rest"]
@@ -138,8 +137,6 @@ class CordMCPConfig:
 
         if isinstance(self.db_path, str) and self.db_path != ":memory:":
             object.__setattr__(self, "db_path", Path(self.db_path).expanduser())
-        if isinstance(self.db_path, Path):
-            set_data_dir(self.db_path.parent)
 
         if self.http_bearer_token is not None:
             cleaned_bearer = self.http_bearer_token.strip()

@@ -92,7 +92,7 @@ def register_discovery_tools(server: MCPServer[Any], get_engine: EngineGetter) -
         """Get Cord MCP runtime status, authenticated identity, token type, Gateway intents, cache counts, and FTS5 store stats.
 
         Returns:
-            JSON object with `mode`, `token_type`, `token_rotated`, `token`, `gateway_ready`, `user`
+            JSON object with `mode`, `token_type`, `token_rotated`, `gateway_ready`, `user`
             (`bot_user` is a legacy alias), `active_intents`, `degraded_intents_warning`, `read_only`,
             `allowed_guilds`, `cache`, and `store`.
         """

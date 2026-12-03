@@ -18,6 +18,7 @@ type TokenTypeSetting = typing.Literal["auto", "bot", "user", "bearer"]
 
 _TIMEOUT: typing.Final[float] = 10.0
 _MAX_429_RETRIES: typing.Final[int] = 1
+_MAX_PROBE_WAIT: typing.Final[float] = 10.0
 
 
 class TokenResolutionError(ValueError):
@@ -44,9 +45,10 @@ async def resolve_token_type(token: str, configured: TokenTypeSetting = "auto") 
         attempts = [(f"Bot {token}", None), (f"Bearer {token}", "bearer"), (token, None)]
 
     last_status = 0
+    inconclusive_status: int | None = None
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            for index, (authorization, fixed_type) in enumerate(attempts):
+            for authorization, fixed_type in attempts:
                 for attempt in range(_MAX_429_RETRIES + 1):
                     async with session.get(
                         f"{REST_API_URL}/users/@me", headers={"Authorization": authorization}
@@ -61,17 +63,19 @@ async def resolve_token_type(token: str, configured: TokenTypeSetting = "auto") 
                         if response.status == 429 and attempt < _MAX_429_RETRIES:
                             body = typing.cast("dict[str, typing.Any]", await response.json(content_type=None))
                             retry_after = float(body.get("retry_after", 1.0))
-                            await asyncio.sleep(min(retry_after, 2.0))
+                            if retry_after > _MAX_PROBE_WAIT:
+                                msg = (
+                                    f"Discord rate limited the token probe for {retry_after:.0f}s. "
+                                    "Pass --token-type to skip it."
+                                )
+                                raise TokenResolutionError(msg)
+                            await asyncio.sleep(retry_after)
                             continue
 
                         break
 
-                if last_status != 401 and index == len(attempts) - 1:
-                    msg = (
-                        f"Discord returned HTTP {last_status} while detecting the token type. "
-                        "Pass --token-type bot, user, or bearer to skip the probe."
-                    )
-                    raise TokenResolutionError(msg)
+                if last_status != 401:
+                    inconclusive_status = last_status
     except (aiohttp.ClientError, TimeoutError, OSError) as exc:
         msg = (
             f"Could not reach Discord to detect the token type ({type(exc).__name__}). "
@@ -79,5 +83,11 @@ async def resolve_token_type(token: str, configured: TokenTypeSetting = "auto") 
         )
         raise TokenResolutionError(msg) from exc
 
+    if inconclusive_status is not None:
+        msg = (
+            f"Discord returned HTTP {inconclusive_status} while detecting the token type. "
+            "Pass --token-type bot, user, or bearer to skip the probe."
+        )
+        raise TokenResolutionError(msg)
     msg = "Discord rejected the token. Pass a valid token or the matching --token-type."
     raise TokenResolutionError(msg)

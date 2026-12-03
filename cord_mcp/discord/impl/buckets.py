@@ -590,6 +590,8 @@ class RESTBucketManager:
     @max_rate_limit.setter
     def max_rate_limit(self, value: float) -> None:
         self._max_rate_limit = value
+        for bucket in self._real_hashes_to_buckets.values():
+            bucket._max_rate_limit = value  # pyright: ignore[reportPrivateUsage]
 
     @property
     def is_alive(self) -> bool:

@@ -9,6 +9,7 @@ import inspect
 import logging
 from collections.abc import AsyncIterable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Self, cast
 
 import msgspec
@@ -49,6 +50,7 @@ from cord_mcp.discord.events.reaction_events import (
 )
 from cord_mcp.discord.events.shard_events import ShardReadyEvent
 from cord_mcp.discord.guilds import GatewayGuild, Guild, Member, PartialGuild, RESTGuild, Role
+from cord_mcp.discord.impl.client_properties import set_data_dir
 from cord_mcp.discord.impl.gateway_bot import GatewayBot
 from cord_mcp.discord.impl.rest import RESTApp, RESTClientImpl
 from cord_mcp.discord.intents import Intents
@@ -245,6 +247,8 @@ class CordMCPEngine:
         gateway_bot: GatewayBot | None = None,
     ) -> None:
         self._config = config
+        if isinstance(config.db_path, Path):
+            set_data_dir(config.db_path.parent)
         self._store = store if store is not None else MessageStore(config.db_path)
         self._owns_store = store is None
 
@@ -426,7 +430,9 @@ class CordMCPEngine:
                             self._bot._event_manager._auto_chunk_members = False  # pyright: ignore[reportPrivateUsage]
                             bot_rest = getattr(self._bot, "rest", None)
                             if isinstance(bot_rest, RESTClientImpl):
-                                self._retag_rest_client(bot_rest)
+                                self._retag_rest_client(
+                                    bot_rest, normalize_bot_token(getattr(self._bot, "token", self._config.token))
+                                )
                         if not getattr(self._bot, "is_alive", True) and hasattr(self._bot, "start"):
                             start_res = self._bot.start()
                             if inspect.isawaitable(start_res):
@@ -475,13 +481,13 @@ class CordMCPEngine:
                 await self._cleanup_resources()
                 raise
 
-    def _retag_rest_client(self, client: RESTClientImpl) -> None:
+    def _retag_rest_client(self, client: RESTClientImpl, token: str | None = None) -> None:
         if self._token_type not in ("user", "bearer"):
             if self._config.uses_safe_rate_limits(self._token_type or "bot"):
                 client.apply_safe_defaults()
             return
         client._token_type = TokenType.USER if self._token_type == "user" else TokenType.BEARER  # pyright: ignore[reportPrivateUsage]
-        client.set_token(self._config.token)
+        client.set_token(token or self._config.token)
         if self._config.uses_safe_rate_limits(self._token_type):
             client.apply_safe_defaults()
 
@@ -949,7 +955,6 @@ class CordMCPEngine:
             "gateway_ready": self.is_gateway_ready,
             "bot_user": serialize_user(me_user) if me_user is not None else None,
             "user": serialize_user(me_user) if me_user is not None else None,
-            "token": getattr(self._bot, "token", None) if self._bot is not None else None,
             "active_intents": active_intent_list,
             "degraded_intents_warning": self._degraded_intents_warning,
             "read_only": self._config.read_only,

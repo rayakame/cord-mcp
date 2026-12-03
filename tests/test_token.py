@@ -119,6 +119,17 @@ async def test_resolve_token_type_retries_after_429(monkeypatch: pytest.MonkeyPa
     sleep.assert_awaited_once_with(0.0)
 
 
+async def test_resolve_token_type_reports_long_rate_limit(monkeypatch: pytest.MonkeyPatch, properties: None) -> None:
+    session = FakeSession([FakeResponse(429, {"retry_after": 30})])
+    monkeypatch.setattr(token_module.aiohttp, "ClientSession", lambda **kwargs: session)
+    sleep = mock.AsyncMock()
+    monkeypatch.setattr(token_module.asyncio, "sleep", sleep)
+
+    with pytest.raises(token_module.TokenResolutionError, match="rate limited"):
+        await token_module.resolve_token_type("a.b.c", "auto")
+    sleep.assert_not_awaited()
+
+
 async def test_resolve_token_type_handles_connection_errors(monkeypatch: pytest.MonkeyPatch, properties: None) -> None:
     monkeypatch.setattr(token_module.aiohttp, "ClientSession", lambda **kwargs: FailingSession([]))
 

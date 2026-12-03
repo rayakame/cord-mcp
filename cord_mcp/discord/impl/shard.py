@@ -697,6 +697,7 @@ class GatewayShardImpl(shard.GatewayShard):
                 pass
             self._keep_alive_task = None
             self._handshake_event = None
+            self._is_closing = False
             raise
 
         if not self._handshake_event.is_set():
@@ -999,6 +1000,8 @@ class GatewayShardImpl(shard.GatewayShard):
             msg = f"Expected opcode {_HELLO} (HELLO), but received {initial_op}"
             raise errors.GatewayError(msg)
 
+        identify_payload = await self._build_identify_payload() if self._seq is None else None
+
         # Spawn lifetime tasks
         heartbeat_interval = float(hello_payload[_D]["heartbeat_interval"]) / 1_000.0
         heartbeat_task = asyncio.create_task(
@@ -1016,7 +1019,8 @@ class GatewayShardImpl(shard.GatewayShard):
         # Perform handshake
         if self._seq is None:
             self._logger.info("identifying with new session")
-            await self._send_json({_OP: _IDENTIFY, _D: await self._build_identify_payload()}, internal=True)
+            assert identify_payload is not None
+            await self._send_json({_OP: _IDENTIFY, _D: identify_payload}, internal=True)
         else:
             self._logger.info("resuming session %s", self._session_id)
             await self._send_json(

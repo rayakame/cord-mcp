@@ -1482,6 +1482,16 @@ async def test_bearer_token_falls_back_to_rest_mode() -> None:
         assert engine.active_intents is None
 
 
+async def test_engine_sets_client_data_dir_from_database(tmp_path) -> None:
+    from cord_mcp.discord.impl import client_properties
+
+    db = tmp_path / "db" / "messages.db"
+    engine = CordMCPEngine(CordMCPConfig(token="test-bot-token", db_path=db))
+
+    assert client_properties._data_dir == db.parent
+    await engine.close()
+
+
 async def test_engine_cache_first_reads_rest_fallback_and_permissions() -> None:
     cache = FakeCache()
     cached_guild = _make_gateway_guild(GUILD_ID, "Asgard")

@@ -2061,6 +2061,22 @@ class TestRESTClientImplAsync:
         _, kwargs = rest_client._client_session.request.call_args_list[0]
         assert kwargs["headers"][rest._AUTHORIZATION_HEADER] == "token"
 
+    async def test_apply_safe_defaults_keeps_explicit_max_rate_limit(self):
+        client = rest.RESTClientImpl(
+            cache=None,
+            http_settings=mock.Mock(),
+            max_rate_limit=10.0,
+            proxy_settings=mock.Mock(),
+            token="token",
+            token_type="user",
+            rest_url=None,
+            executor=None,
+        )
+
+        client.apply_safe_defaults()
+
+        assert client._bucket_manager.max_rate_limit == 10.0
+
     async def test_start_creates_semaphore_when_limited(self, rest_client):
         rest_client._close_event = None
         rest_client._max_concurrent_requests = 2
@@ -2074,16 +2090,19 @@ class TestRESTClientImplAsync:
         assert isinstance(rest_client._request_semaphore, asyncio.Semaphore)
         await rest_client.close()
 
-    async def test__request_slot_paces_requests(self, rest_client):
-        loop = asyncio.get_running_loop()
+    async def test__request_slot_paces_requests(self, rest_client, monkeypatch):
         rest_client._min_request_interval = 0.05
-        rest_client._last_request_at = loop.time() - 0.03
-        started_at = loop.time()
+        rest_client._last_request_at = 100.0
+        sleep = mock.AsyncMock()
+        loop = mock.Mock(time=mock.Mock(return_value=100.0))
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
 
         async with rest_client._request_slot():
             pass
 
-        assert loop.time() - started_at >= 0.019
+        sleep.assert_awaited_once()
+        assert sleep.await_args.args[0] == pytest.approx(0.05)
 
     async def test__request_slot_limits_concurrency(self, rest_client):
         rest_client._request_semaphore = asyncio.Semaphore(1)
@@ -2150,6 +2169,27 @@ class TestRESTClientImplAsync:
 
         with pytest.raises(errors.HTTPResponseError):
             await rest_client._request(route)
+
+    async def test_request_does_not_resubmit_after_body_timeout(self, rest_client):
+        class StubResponse:
+            status = http.HTTPStatus.OK
+            reason = "ok"
+            content_type = "application/json"
+            headers: dict[str, str] = {}
+            real_url = "https://some.url"
+
+            async def read(self) -> bytes:
+                raise TimeoutError
+
+        route = routes.Route("POST", "/something/{channel}/somewhere").compile(channel=123)
+        rest_client._client_session.request.return_value = StubResponse()
+        rest_client._parse_ratelimits = mock.AsyncMock(return_value=None)
+        rest_client._max_retries = 2
+
+        with pytest.raises(errors.HTTPError, match="body read failed"):
+            await rest_client._request(route)
+
+        assert rest_client._client_session.request.call_count == 1
 
     @hikari_test_helpers.timeout()
     async def test_request_when_user_token_sets_browser_headers(self, rest_client, exit_exception, monkeypatch):

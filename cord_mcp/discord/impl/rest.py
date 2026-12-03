@@ -651,7 +651,7 @@ class RESTClientImpl(rest_api.RESTClient):
             self._max_concurrent_requests = 2
         if self._min_request_interval is None:
             self._min_request_interval = 0.1
-        if self._bucket_manager.max_rate_limit < 900.0:
+        if self._bucket_manager.max_rate_limit == 300.0:
             self._bucket_manager.max_rate_limit = 900.0
         if self._close_event is not None and self._request_semaphore is None and self._max_concurrent_requests:
             self._request_semaphore = asyncio.Semaphore(self._max_concurrent_requests)
@@ -921,7 +921,11 @@ class RESTClientImpl(rest_api.RESTClient):
                             )
                         )
                         if hasattr(response, "read"):
-                            await response.read()
+                            try:
+                                await response.read()
+                            except (TimeoutError, aiohttp.ClientConnectionError) as exc:
+                                # Headers arrived, so the server may already have applied the write; do not resubmit.
+                                raise errors.HTTPError(message=f"response body read failed: {exc}") from exc
 
                     if trace_logging_enabled:
                         time_taken = (time.time() - start) * 1_000  # pyright: ignore[reportPossiblyUnboundVariable]

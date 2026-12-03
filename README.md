@@ -151,7 +151,7 @@ What the server does for user tokens:
 
 Recommended: run one Gateway session per token, keep the token out of the official desktop/mobile client if possible, and use `--read-only` when you only need search. Tools run with your account's permissions; missing rights surface as Discord 403 errors. Bot-only surfaces (application commands, interactions) are not exposed. DMs work when addressed by channel ID but are not listed; guild allowlists also filter them out.
 
-`get_bot_status` includes the current token so a rotated value can be written back; treat its output as secret.
+`get_bot_status` reports `token_rotated`; the rotated value itself is only shown in the TRACE log, so restart with the value from there if Discord rotated it.
 
 > [!NOTE]
 > TLS fingerprints and HTTP/2 behavior still come from `aiohttp`, not Chrome. Discord's anti-abuse checks look at those too, so a stable egress IP (no roaming VPN) and not sharing the token with other clients reduce the risk further.
